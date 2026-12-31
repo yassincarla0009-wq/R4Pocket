@@ -1,4 +1,4 @@
-MEUCIQCfk4K7M1a96jpswOt8HRWgXKQ1yyk0tL/seBcQaKRmtQIgCitUZZLxDY7mZaR7B8yGCXAdHL3rQNB72E7ttA7J1Ho=
+MEYCIQDbCucSuO43+0SIUtPB7VuZASsNMvzN6BGawCJosugFwwIhAIVmjKYurBvg0JBTzG2jT9eZTQLJHTPMeoxyCkmAVmUT
 {
  "app": {
   "version": "1.1.0",
@@ -9,6 +9,14 @@ MEUCIQCfk4K7M1a96jpswOt8HRWgXKQ1yyk0tL/seBcQaKRmtQIgCitUZZLxDY7mZaR7B8yGCXAdHL3r
   "notes": "Finds board and app updates on GitHub."
  },
  "firmware": [
+  {
+   "version": "1.2.0",
+   "code": 3,
+   "file": "updates/R4Pocket-1.2.0.ota",
+   "size": 146401,
+   "sha256": "8bc27b4eaa3cc61bd937ac17336541b52a6ad9dae92b463d4aaaf028ed821469",
+   "notes": "The board sets its own clock when it starts."
+  },
   {
    "version": "1.1.0",
    "code": 2,

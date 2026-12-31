@@ -514,6 +514,21 @@ void cmdTime(String w[], int n) {
   done(true);
 }
 
+// The clock stops when the power does. Once  time <hours>  was used, the board gets the time from the
+// internet by itself: right after it starts, and twice a day so it doesn't drift.
+void clockLoop() {
+  static unsigned long last = 0, wait = 0;
+  if (millis() - last < wait) return;
+  last = millis();
+  wait = 10000;                                 // not online or no answer yet: try again soon
+  if (apMode || !prefs.isKey("utc") || WiFi.status() != WL_CONNECTED) return;
+  unsigned long epoch = WiFi.getTime();
+  if (epoch < 1700000000UL) return;             // the Wi-Fi chip hasn't got the real time yet
+  RTCTime now((time_t)(epoch + (long)(prefs.getFloat("utc", 0) * 3600)));
+  RTC.setTime(now);
+  wait = 12UL * 3600 * 1000;
+}
+
 const char *company(uint16_t id) {
   switch (id) {
     case 0x004C: return "Apple";
@@ -730,6 +745,7 @@ void loop() {
   pairLoop();
   webLoop();
   netWatch();
+  clockLoop();
 }
 
 ==============================================================================
@@ -1876,5 +1892,5 @@ FILE: version.h
 // The firmware's version. Raise FW_CODE by one for every release: the phone app compares it to decide
 // whether an update is newer. tools/make_ota.py reads both lines, so keep them in this shape.
 #pragma once
-#define FW_VERSION "1.1.0"
-#define FW_CODE 2
+#define FW_VERSION "1.2.0"
+#define FW_CODE 3
