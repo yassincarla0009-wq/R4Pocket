@@ -1,12 +1,12 @@
-MEUCIEVIX2v3Z7xAIqLZq+1Rnx8ezMvYqXekh+TkOWhWYboaAiEAqNHu9lKBGRYKtmqBvP9TvmRJXsBiukqzrtNNd3pdqEs=
+MEUCIHpoUZlFLFMSwNplJS0ZW3LUNmOpUyRLPguwilcoFu+gAiEA/EgWzgsqdBzCQxD1/O73csPwXFufl5E54z9qHzSGUZ8=
 {
  "app": {
-  "version": "1.2.0",
-  "code": 3,
-  "file": "app/R4Pocket-app-1.2.0.apk",
+  "version": "1.3.0",
+  "code": 4,
+  "file": "app/R4Pocket-app-1.3.0.apk",
   "size": 2771484,
-  "sha256": "493c42f1cf052d6c583c12d3011bad5d91e2a4a3724aa315696f3e8a1d64206c",
-  "notes": "Tells you about new app versions as soon as you open it."
+  "sha256": "51866fba93d6ec0eab6b915bdaee56b111aa256c147cf10a4ecf5e917b0d21fe",
+  "notes": "Finds updates sooner, offers app updates before pairing, and names app and board versions clearly."
  },
  "firmware": [
   {
