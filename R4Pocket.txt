@@ -1,0 +1,1880 @@
+==============================================================================
+FILE: R4Pocket.ino
+==============================================================================
+// R4 Pocket — a pocket multitool for the Arduino UNO R4 WiFi, driven from the Serial Monitor.
+// Open the Serial Monitor at 115200 baud (any line ending) and type "help".
+//
+// No extra parts needed: Wi-Fi, Bluetooth LE, the LED matrix, the clock and the pins are all on the board.
+// For your own networks and devices only.
+
+#include <WiFiS3.h>
+#include <ArduinoBLE.h>
+#include <Wire.h>
+#include <RTC.h>
+#include <Preferences.h>
+#include "ArduinoGraphics.h"
+#include "Arduino_LED_Matrix.h"
+#include "arduino_secrets.h"
+#include "version.h"
+
+// Everything the sketch prints goes through `out`: to the Serial Monitor, and while a command from the
+// web page runs, also into a buffer that becomes the page's answer. For the phone app it goes out live,
+// line by line.
+class Tee : public Stream {
+  bool cap = false;
+  String buf;
+  WiFiClient *app = nullptr;
+  void sendApp() { if (app && buf.length()) { app->write((const uint8_t *)buf.c_str(), buf.length()); buf = ""; } }
+ public:
+  void begin(unsigned long baud) { Serial.begin(baud); }
+  explicit operator bool() { return (bool)Serial; }
+  void capture(bool on) { cap = on; if (on) buf = ""; }
+  void live(WiFiClient *c) { sendApp(); app = c; buf = ""; }
+  bool appGone() {                    // the app closed the connection: its Stop button
+    static unsigned long last = 0;
+    if (!app || millis() - last < 400) return false;
+    last = millis();
+    return !app->connected();
+  }
+  bool capturing() { return cap || app; }
+  String captured() { return buf; }
+  size_t write(uint8_t c) override {
+    if (app) { buf += (char)c; if (c == '\n' || buf.length() >= 240) sendApp(); }
+    else if (cap && buf.length() < 4000) buf += (char)c;
+    return Serial.write(c);
+  }
+  size_t write(const uint8_t *b, size_t n) override { for (size_t i = 0; i < n; i++) write(b[i]); return n; }
+  int available() override { return capturing() ? 0 : Serial.available(); }
+  int read() override { return Serial.read(); }
+  int peek() override { return Serial.peek(); }
+  void flush() override { Serial.flush(); }
+};
+Tee out;
+String presetAnswer;      // "timer 5" answers the timer's question in advance (the web page can't type)
+void netStart();
+void netInfo();
+void webStart();
+void webLoop();
+void netWatch();
+void startAP();
+void forgetAddress();
+void appSetup();
+void pairLoop();
+void cmdApp(String w[], int n);
+
+bool apMode = false;                 // on the board's own Wi-Fi, not yours
+IPAddress servedIP(0, 0, 0, 0);      // where the web page and the app find it
+
+// what each pin was last set to, for the app: 0-13 = D0-D13, 14-19 = A0-A5
+char pinMode_[20];                // i input, u pull-up, o output, p PWM, 0 = not touched
+uint8_t pinLevel[20];             // the PWM level
+
+ArduinoLEDMatrix matrix;
+Preferences prefs;
+
+// a place on Earth (used by Where am I, SOS and Weather in the Everyday tab)
+struct Spot { double lat = NAN, lng = NAN; float acc = 0; String how; };
+void morseOut(const String &text, bool talk);
+
+// ------------------------------------------------------------------ LED matrix pictures (8 rows x 12)
+const uint8_t FACE[8][12] = {
+  {0,0,0,0,0,0,0,0,0,0,0,0},
+  {0,0,1,1,0,0,0,0,1,1,0,0},
+  {0,0,1,1,0,0,0,0,1,1,0,0},
+  {0,0,0,0,0,0,0,0,0,0,0,0},
+  {0,0,0,0,0,0,0,0,0,0,0,0},
+  {0,0,1,0,0,0,0,0,0,1,0,0},
+  {0,0,0,1,1,1,1,1,1,0,0,0},
+  {0,0,0,0,0,0,0,0,0,0,0,0}};
+const uint8_t BLINK[8][12] = {
+  {0,0,0,0,0,0,0,0,0,0,0,0},
+  {0,0,0,0,0,0,0,0,0,0,0,0},
+  {0,0,1,1,0,0,0,0,1,1,0,0},
+  {0,0,0,0,0,0,0,0,0,0,0,0},
+  {0,0,0,0,0,0,0,0,0,0,0,0},
+  {0,0,1,0,0,0,0,0,0,1,0,0},
+  {0,0,0,1,1,1,1,1,1,0,0,0},
+  {0,0,0,0,0,0,0,0,0,0,0,0}};
+const uint8_t OK[8][12] = {
+  {0,0,0,0,0,0,0,0,0,0,0,0},
+  {0,0,0,0,0,0,0,0,0,0,1,0},
+  {0,0,0,0,0,0,0,0,0,1,0,0},
+  {0,0,0,0,0,0,0,0,1,0,0,0},
+  {0,1,0,0,0,0,0,1,0,0,0,0},
+  {0,0,1,0,0,0,1,0,0,0,0,0},
+  {0,0,0,1,0,1,0,0,0,0,0,0},
+  {0,0,0,0,1,0,0,0,0,0,0,0}};
+const uint8_t FAIL[8][12] = {
+  {0,0,1,0,0,0,0,0,0,1,0,0},
+  {0,0,0,1,0,0,0,0,1,0,0,0},
+  {0,0,0,0,1,0,0,1,0,0,0,0},
+  {0,0,0,0,0,1,1,0,0,0,0,0},
+  {0,0,0,0,0,1,1,0,0,0,0,0},
+  {0,0,0,0,1,0,0,1,0,0,0,0},
+  {0,0,0,1,0,0,0,0,1,0,0,0},
+  {0,0,1,0,0,0,0,0,0,1,0,0}};
+// "scanning": a dot with waves that grow, frame by frame
+uint8_t scanFrame[8][12];
+
+void show(const uint8_t f[8][12]) {
+  memcpy(scanFrame, f, sizeof(scanFrame));
+  matrix.renderBitmap(scanFrame, 8, 12);
+}
+
+void scanAnim() {               // call often during long jobs
+  static uint8_t step = 0;
+  static unsigned long last = 0;
+  if (millis() - last < 120) return;
+  last = millis();
+  memset(scanFrame, 0, sizeof(scanFrame));
+  scanFrame[6][5] = scanFrame[6][6] = scanFrame[7][5] = scanFrame[7][6] = 1;
+  uint8_t waves = step % 4;
+  for (uint8_t w = 1; w <= waves; w++) {
+    int r = w * 2;                              // arcs above the dot
+    for (int x = 0; x < 12; x++) {
+      for (int y = 0; y < 8; y++) {
+        float dx = x - 5.5, dy = y - 6.5;
+        float d = sqrt(dx * dx + dy * dy);
+        if (dy < 0 && fabs(d - r) < 0.55) scanFrame[y][x] = 1;
+      }
+    }
+  }
+  step++;
+  matrix.renderBitmap(scanFrame, 8, 12);
+}
+
+void scrollText(const String &text) {
+  matrix.beginDraw();
+  matrix.stroke(0xFFFFFFFF);
+  matrix.textScrollSpeed(55);
+  matrix.textFont(Font_5x7);
+  matrix.beginText(0, 1, 0xFFFFFF);
+  matrix.print("  " + text + "  ");
+  matrix.endText(SCROLL_LEFT);
+  matrix.endDraw();
+  show(FACE);
+}
+
+// ------------------------------------------------------------------ standby animation
+// Four dots bouncing in a wave (like Google's), then the name scrolls by, then again.
+// It never blocks: loop() calls it often and it draws one small step at a time.
+const char IDLE_TEXT[] = "Sasos Mini flipper zero";
+unsigned long holdUntil = 0;      // something else is on the matrix until then
+
+void holdMatrix(unsigned long ms) { holdUntil = millis() + ms; }
+
+void idleAnim() {
+  static uint8_t phase = 0;                  // 0 = dots, 1 = text
+  static unsigned long phaseStart = 0, lastStep = 0;
+  static int x = 12;
+  unsigned long now = millis();
+  if (now < holdUntil) { phase = 0; phaseStart = now; return; }
+  if (now - lastStep < 45) return;
+  lastStep = now;
+  if (phase == 0) {
+    float t = (now - phaseStart) / 1000.0;
+    memset(scanFrame, 0, sizeof(scanFrame));
+    for (int k = 0; k < 4; k++) {
+      float s = sin(t * 2 * PI * 1.1 - k * 0.7);          // each dot a little behind the one before
+      int y = 4 - (int)round(max(0.0f, s) * 3);            // only up, like a bounce
+      int x0 = 1 + k * 3;
+      scanFrame[y][x0] = scanFrame[y][x0 + 1] = scanFrame[y + 1][x0] = scanFrame[y + 1][x0 + 1] = 1;
+    }
+    matrix.renderBitmap(scanFrame, 8, 12);
+    if (t > 3.2) { phase = 1; x = 12; }
+  } else {
+    matrix.beginDraw();
+    matrix.background(0);
+    matrix.clear();
+    matrix.stroke(0xFFFFFFFF);
+    matrix.textFont(Font_5x7);
+    matrix.text(IDLE_TEXT, x, 1);
+    matrix.endDraw();
+    if (--x < -(int)(strlen(IDLE_TEXT) * 5)) { phase = 0; phaseStart = now; }
+  }
+}
+
+// ------------------------------------------------------------------ small helpers
+bool stopRequested() {            // any key in the Serial Monitor stops a long job, and so does the app
+  if (out.appGone()) return true;
+  if (!out.available()) return false;
+  while (out.available()) out.read();
+  out.println(F("  stopped"));
+  return true;
+}
+
+void done(bool good) {             // a tick or a cross for 1.5 s, then the standby animation
+  show(good ? OK : FAIL);
+  holdMatrix(1500);
+}
+
+String bars(int rssi) {           // signal strength as 4 little bars
+  int n = rssi > -55 ? 4 : rssi > -67 ? 3 : rssi > -78 ? 2 : rssi > -88 ? 1 : 0;
+  String s;
+  for (int i = 0; i < 4; i++) s += i < n ? '#' : '.';
+  return s;
+}
+
+String pad(String s, unsigned int n) {
+  if (s.length() > n) s = s.substring(0, n - 1) + "~";
+  while (s.length() < n) s += ' ';
+  return s;
+}
+
+const char *security(uint8_t e) {
+  switch (e) {
+    case ENC_TYPE_NONE: return "open";
+    case ENC_TYPE_WEP: return "WEP (weak)";
+    case ENC_TYPE_WPA: return "WPA";
+    case ENC_TYPE_WPA2: return "WPA2";
+    case ENC_TYPE_WPA2_ENTERPRISE: return "WPA2-Ent";
+    case ENC_TYPE_WPA3: return "WPA3";
+    default: return "?";
+  }
+}
+
+// Splits a command line into words; "quoted words" stay together. starts[] = where each word begins.
+int split(const String &s, String words[], int starts[], int max) {
+  int n = 0;
+  unsigned int i = 0;
+  while (i < s.length() && n < max) {
+    while (i < s.length() && s[i] == ' ') i++;
+    if (i >= s.length()) break;
+    starts[n] = i;
+    if (s[i] == '"') {
+      int end = s.indexOf('"', i + 1);
+      if (end < 0) end = s.length();
+      words[n++] = s.substring(i + 1, end);
+      i = end + 1;
+    } else {
+      int end = s.indexOf(' ', i);
+      if (end < 0) end = s.length();
+      words[n++] = s.substring(i, end);
+      i = end;
+    }
+  }
+  return n;
+}
+
+int pinNumber(String p) {         // "7" -> 7, "A0" -> A0
+  p.toUpperCase();
+  if (p.startsWith("A")) {
+    int a = p.substring(1).toInt();
+    const int an[] = {A0, A1, A2, A3, A4, A5};
+    return (a >= 0 && a <= 5 && p.length() == 2) ? an[a] : -1;
+  }
+  int d = p.toInt();
+  return (p.length() > 0 && isDigit(p[0]) && d >= 0 && d <= 13) ? d : -1;
+}
+
+// ------------------------------------------------------------------ radios: Wi-Fi and Bluetooth take turns
+bool bleOn = false;
+
+void bleOff() {
+  if (bleOn) { BLE.end(); bleOn = false; delay(200); }
+}
+
+bool wifiReady() {
+  bleOff();
+  if (WiFi.status() == WL_NO_MODULE) {
+    out.println(F("  ! the Wi-Fi chip doesn't answer"));
+    return false;
+  }
+  return true;
+}
+
+bool needOnline() {
+  if (!wifiReady()) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    out.println(F("  ! not on a network: wifi join \"name\" password"));
+    return false;
+  }
+  return true;
+}
+
+bool joinWifi(const String &ssid, const String &pass) {
+  if (!wifiReady()) return false;
+  out.print(F("  joining \"")); out.print(ssid); out.println(F("\" ..."));
+  show(BLINK);
+  int st = pass.length() ? WiFi.begin(ssid.c_str(), pass.c_str()) : WiFi.begin(ssid.c_str());
+  for (int i = 0; i < 20 && WiFi.status() != WL_CONNECTED; i++) { delay(500); scanAnim(); }
+  // the address arrives a moment after joining
+  for (int i = 0; i < 20 && WiFi.localIP() == IPAddress(0, 0, 0, 0); i++) { delay(250); scanAnim(); }
+  if (WiFi.status() == WL_CONNECTED) {
+    out.print(F("  connected: ")); out.print(WiFi.localIP());
+    out.print(F("  signal ")); out.println(bars(WiFi.RSSI()));
+    done(true);
+    return true;
+  }
+  (void)st;
+  out.println(F("  ! couldn't join (wrong password, too far, or 5 GHz only: the R4 does 2.4 GHz)"));
+  done(false);
+  return false;
+}
+
+// ------------------------------------------------------------------ commands
+void cmdHelp() {
+  out.println(F(
+    "\n  Tools (type the words; menu goes back to the numbers)\n"
+    "  info                        board, Wi-Fi chip, clock, uptime\n"
+    "  wifi scan                   Wi-Fi networks around you\n"
+    "  wifi join \"name\" password   join a network (remembered)\n"
+    "  wifi join                   join the remembered network again\n"
+    "  wifi status | leave | forget\n"
+    "  lan scan [first] [last]     which devices answer on your network (ping)\n"
+    "  ping <host> [count]         e.g. ping google.com\n"
+    "  port <host> <port>          is a TCP port open? e.g. port 192.168.1.1 80\n"
+    "  get <url>                   download the start of a web page (http/https)\n"
+    "  time [utc offset]           set the board's clock from the internet, e.g. time 2\n"
+    "  ble scan [seconds]          Bluetooth LE devices nearby\n"
+    "  i2c scan                    I2C parts wired to SDA/SCL\n"
+    "  pin <pin> read|high|low|input|pullup|pwm <0-255>   e.g. pin 13 high, pin A0 read\n"
+    "  adc <A0-A5> [samples]       live bar graph of an analog pin\n"
+    "  tone <freq> [ms] [pin]      beep a buzzer (default pin 8)\n"
+    "  matrix <text>               scroll text on the LED matrix\n"
+    "  matrix face | off\n"
+    "  matrix draw <24 hex digits> your own picture, 12 dots per 3 digits, top row first\n"
+    "  app                         the phone app: paired phones, app forget, app web on|off\n"
+    "  ip                          the web page's address (ip auto = let the router pick again)\n"));
+}
+
+void cmdInfo() {
+  out.println(F("  board: Arduino UNO R4 WiFi (Renesas RA4M1 + ESP32-S3)"));
+  out.println(F("  R4 Pocket firmware: " FW_VERSION));
+  if (wifiReady()) {
+    out.print(F("  Wi-Fi chip firmware: ")); out.println(WiFi.firmwareVersion());
+    byte mac[6]; WiFi.macAddress(mac);
+    out.print(F("  MAC: "));
+    for (int i = 0; i < 6; i++) { if (mac[i] < 16) out.print('0'); out.print(mac[i], HEX); if (i < 5) out.print(':'); }
+    out.println();
+    out.print(F("  network: "));
+    if (WiFi.status() == WL_CONNECTED) { out.print(WiFi.SSID()); out.print("  "); out.println(WiFi.localIP()); }
+    else out.println(F("not connected"));
+  }
+  RTCTime t; RTC.getTime(t);
+  out.print(F("  clock: ")); out.println(String(t));
+  unsigned long s = millis() / 1000;
+  out.print(F("  uptime: ")); out.print(s / 3600); out.print("h "); out.print(s / 60 % 60); out.print("m "); out.print(s % 60); out.println("s");
+}
+
+void cmdWifiScan() {
+  if (!wifiReady()) return;
+  out.println(F("  scanning..."));
+  scanAnim();
+  int n = WiFi.scanNetworks();
+  if (n <= 0) { out.println(F("  no networks found")); done(false); return; }
+  // strongest first
+  int order[40]; int m = min(n, 40);
+  for (int i = 0; i < m; i++) order[i] = i;
+  for (int i = 0; i < m; i++) for (int j = i + 1; j < m; j++)
+    if (WiFi.RSSI(order[j]) > WiFi.RSSI(order[i])) { int t = order[i]; order[i] = order[j]; order[j] = t; }
+  out.println(F("  signal  dBm  ch  security    name"));
+  for (int k = 0; k < m; k++) {
+    int i = order[k];
+    String name = WiFi.SSID(i);
+    if (!name.length()) name = "(hidden)";
+    out.print("  "); out.print(bars(WiFi.RSSI(i)));
+    out.print("   "); out.print(pad(String(WiFi.RSSI(i)), 5));
+    out.print(pad(String(WiFi.channel(i)), 4));
+    out.print(pad(security(WiFi.encryptionType(i)), 12));
+    out.println(name);
+  }
+  out.print("  "); out.print(n); out.println(F(" networks"));
+  done(true);
+}
+
+void cmdWifi(String w[], int n, int starts[], const String &line) {
+  String sub = n > 1 ? w[1] : "status";
+  if (sub == "scan") cmdWifiScan();
+  else if (sub == "join") {
+    String ssid, pass;
+    if (n > 2) {
+      ssid = w[2];
+      if (n > 3) pass = line.substring(starts[3]);       // the password may contain spaces
+      pass.trim();
+      if (pass.startsWith("\"") && pass.endsWith("\"") && pass.length() > 1) pass = pass.substring(1, pass.length() - 1);
+    } else {
+      ssid = prefs.getString("ssid", "");
+      pass = prefs.getString("pass", "");
+      if (!ssid.length()) { out.println(F("  no remembered network: wifi join \"name\" password")); return; }
+    }
+    if (joinWifi(ssid, pass)) { prefs.putString("ssid", ssid); prefs.putString("pass", pass); }
+  } else if (sub == "status") {
+    if (!wifiReady()) return;
+    if (WiFi.status() != WL_CONNECTED) { out.println(F("  not connected")); return; }
+    out.print(F("  network: ")); out.println(WiFi.SSID());
+    out.print(F("  address: ")); out.print(WiFi.localIP()); out.print(F("  gateway: ")); out.println(WiFi.gatewayIP());
+    out.print(F("  signal: ")); out.print(bars(WiFi.RSSI())); out.print(' '); out.print(WiFi.RSSI()); out.println(F(" dBm"));
+  } else if (sub == "leave") {
+    if (wifiReady()) { WiFi.disconnect(); out.println(F("  left the network")); }
+  } else if (sub == "forget") {
+    prefs.remove("ssid"); prefs.remove("pass");
+    out.println(F("  remembered network deleted"));
+  } else out.println(F("  wifi scan | join | status | leave | forget"));
+}
+
+void cmdLanScan(String w[], int n) {
+  if (!needOnline()) return;
+  IPAddress me = WiFi.localIP();
+  int first = n > 2 ? w[2].toInt() : 1, last = n > 3 ? w[3].toInt() : 254;
+  first = constrain(first, 1, 254); last = constrain(last, first, 254);
+  out.print(F("  pinging ")); out.print(me[0]); out.print('.'); out.print(me[1]); out.print('.'); out.print(me[2]);
+  out.print('.'); out.print(first); out.print(F(" to .")); out.print(last); out.println(F(" (any key stops)"));
+  int found = 0;
+  for (int h = first; h <= last; h++) {
+    if (stopRequested()) break;
+    scanAnim();
+    IPAddress ip(me[0], me[1], me[2], h);
+    if (ip == me) continue;
+    int ms = WiFi.ping(ip, 64, 1);
+    if (ms >= 0) {
+      found++;
+      out.print("  "); out.print(pad(ip.toString(), 17)); out.print(ms); out.print(F(" ms"));
+      if (ip == WiFi.gatewayIP()) out.print(F("   (router)"));
+      out.println();
+    }
+  }
+  out.print("  "); out.print(found); out.println(F(" devices answered (some never answer pings)"));
+  done(found > 0);
+}
+
+void cmdPing(String w[], int n) {
+  if (n < 2) { out.println(F("  ping <host> [count]")); return; }
+  if (!needOnline()) return;
+  int count = n > 2 ? constrain(w[2].toInt(), 1, 50) : 4, got = 0;
+  for (int i = 0; i < count; i++) {
+    if (stopRequested()) break;
+    scanAnim();
+    int ms = WiFi.ping(w[1].c_str(), 64, 1);
+    out.print("  "); out.print(w[1]);
+    if (ms >= 0) { got++; out.print(F(": reply in ")); out.print(ms); out.println(F(" ms")); }
+    else out.println(F(": no reply"));
+    delay(300);
+  }
+  out.print("  "); out.print(got); out.print('/'); out.print(count); out.println(F(" replies"));
+  done(got > 0);
+}
+
+void cmdPort(String w[], int n) {
+  if (n < 3) { out.println(F("  port <host> <port>")); return; }
+  if (!needOnline()) return;
+  WiFiClient c;
+  c.setConnectionTimeout(3000);
+  scanAnim();
+  bool open = c.connect(w[1].c_str(), w[2].toInt());
+  c.stop();
+  out.print("  "); out.print(w[1]); out.print(':'); out.print(w[2]);
+  out.println(open ? F(" is open") : F(" is closed or unreachable"));
+  done(open);
+}
+
+void cmdGet(String w[], int n) {
+  if (n < 2) { out.println(F("  get <url>   e.g. get http://example.com")); return; }
+  if (!needOnline()) return;
+  String url = w[1];
+  bool tls = url.startsWith("https://");
+  if (url.indexOf("://") >= 0) url = url.substring(url.indexOf("://") + 3);
+  int slash = url.indexOf('/');
+  String host = slash < 0 ? url : url.substring(0, slash), path = slash < 0 ? "/" : url.substring(slash);
+  int port = tls ? 443 : 80, colon = host.indexOf(':');
+  if (colon >= 0) { port = host.substring(colon + 1).toInt(); host = host.substring(0, colon); }
+  WiFiClient plain; WiFiSSLClient secure;
+  Client &c = tls ? (Client &)secure : (Client &)plain;
+  scanAnim();
+  if (!c.connect(host.c_str(), port)) { out.println(F("  ! couldn't connect")); done(false); return; }
+  c.print("GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: R4Pocket\r\nConnection: close\r\n\r\n");
+  unsigned long until = millis() + 10000;
+  int shown = 0;
+  while ((c.connected() || c.available()) && millis() < until && shown < 1500) {
+    if (c.available()) { out.write(c.read()); shown++; }
+    else { scanAnim(); delay(5); }
+    if (stopRequested()) break;
+  }
+  c.stop();
+  out.println(shown >= 1500 ? F("\n  ... (first 1500 characters)") : F(""));
+  done(shown > 0);
+}
+
+void cmdTime(String w[], int n) {
+  RTCTime t;
+  if (n > 1 || WiFi.status() == WL_CONNECTED) {
+    if (!needOnline()) return;
+    float offset = n > 1 ? w[1].toFloat() : prefs.getFloat("utc", 0);
+    unsigned long epoch = 0;
+    for (int i = 0; i < 10 && !epoch; i++) { scanAnim(); epoch = WiFi.getTime(); if (!epoch) delay(500); }
+    if (!epoch) { out.println(F("  ! no time from the internet")); done(false); return; }
+    RTCTime now((time_t)(epoch + (long)(offset * 3600)));
+    RTC.setTime(now);
+    prefs.putFloat("utc", offset);
+    out.print(F("  clock set (UTC")); out.print(offset >= 0 ? "+" : ""); out.print(offset, 1); out.println(F(")"));
+  }
+  RTC.getTime(t);
+  out.print(F("  ")); out.println(String(t));
+  if (t.getYear() < 2020) out.println(F("  (not set yet: join Wi-Fi, then type time 2 for UTC+2)"));
+  done(true);
+}
+
+const char *company(uint16_t id) {
+  switch (id) {
+    case 0x004C: return "Apple";
+    case 0x0006: return "Microsoft";
+    case 0x0075: return "Samsung";
+    case 0x00E0: return "Google";
+    case 0x0087: return "Garmin";
+    case 0x0157: return "Huami/Amazfit";
+    case 0x038F: return "Xiaomi";
+    case 0x027D: return "Huawei";
+    case 0x0059: return "Nordic";
+    case 0x02E5: return "Espressif";
+    default: return "";
+  }
+}
+
+struct BleSeen { char addr[18]; char name[21]; char maker[14]; int rssi; };
+
+void cmdBle(String w[], int n) {
+  if (out.capturing()) { out.println(F("  ! a Bluetooth scan would cut the Wi-Fi this page uses: run it from the Serial Monitor")); return; }
+  int secs = n > 2 ? constrain(w[2].toInt(), 1, 60) : 8;
+  if (WiFi.status() == WL_CONNECTED) WiFi.disconnect();   // the radio does one thing at a time
+  if (!bleOn) {
+    if (!BLE.begin()) { out.println(F("  ! Bluetooth didn't start (update the Wi-Fi chip's firmware?)")); done(false); return; }
+    bleOn = true;
+  }
+  static BleSeen seen[30];
+  int count = 0;
+  out.print(F("  listening for ")); out.print(secs); out.println(F(" s ..."));
+  BLE.scan(true);
+  unsigned long until = millis() + secs * 1000UL;
+  while (millis() < until) {
+    if (stopRequested()) break;
+    scanAnim();
+    BLEDevice d = BLE.available();
+    if (!d) continue;
+    String a = d.address();
+    int k = 0;
+    while (k < count && a != seen[k].addr) k++;
+    if (k == count) {
+      if (count == 30) continue;
+      memset(&seen[k], 0, sizeof(BleSeen));
+      a.toCharArray(seen[k].addr, 18);
+      seen[k].rssi = -999;
+      count++;
+    }
+    seen[k].rssi = max(seen[k].rssi, d.rssi());
+    if (d.hasLocalName() && !seen[k].name[0]) d.localName().toCharArray(seen[k].name, 21);
+    if (d.hasManufacturerData() && !seen[k].maker[0]) {
+      uint8_t buf[32]; int len = d.manufacturerDataLength();
+      if (len >= 2 && len <= 32 && d.manufacturerData(buf, len)) strncpy(seen[k].maker, company(buf[0] | (buf[1] << 8)), 13);
+    }
+  }
+  BLE.stopScan();
+  for (int i = 0; i < count; i++) for (int j = i + 1; j < count; j++)
+    if (seen[j].rssi > seen[i].rssi) { BleSeen t = seen[i]; seen[i] = seen[j]; seen[j] = t; }
+  out.println(F("  signal  dBm  address            maker          name"));
+  for (int i = 0; i < count; i++) {
+    out.print("  "); out.print(bars(seen[i].rssi)); out.print("   ");
+    out.print(pad(String(seen[i].rssi), 5)); out.print(pad(seen[i].addr, 19));
+    out.print(pad(seen[i].maker, 15)); out.println(seen[i].name[0] ? seen[i].name : "");
+  }
+  out.print("  "); out.print(count); out.println(F(" devices"));
+  done(count > 0);
+  bleOff();
+  netStart();                                   // back on Wi-Fi, web page included
+}
+
+void cmdI2c() {
+  Wire.begin();
+  int found = 0;
+  for (uint8_t a = 1; a < 127; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      found++;
+      out.print(F("  device at 0x")); if (a < 16) out.print('0'); out.println(a, HEX);
+    }
+  }
+  out.print("  "); out.print(found); out.println(F(" I2C devices on SDA/SCL"));
+  done(found > 0);
+}
+
+void cmdPin(String w[], int n) {
+  if (n < 3) { out.println(F("  pin <pin> read|high|low|input|pullup|pwm <0-255>")); return; }
+  int p = pinNumber(w[1]);
+  if (p < 0) { out.println(F("  ! pins are 0-13 and A0-A5")); return; }
+  w[1].toUpperCase();
+  String a = w[2];
+  int k = w[1].startsWith("A") ? 14 + w[1].substring(1).toInt() : p;
+  if (a == "read") {
+    out.print(F("  ")); out.print(w[1]); out.print(F(" = ")); out.print(digitalRead(p) ? "HIGH" : "LOW");
+    if (w[1].startsWith("A") || w[1].startsWith("a")) { out.print(F("   analog ")); out.print(analogRead(p)); out.print(F("/1023")); }
+    out.println();
+  } else if (a == "high" || a == "low") {
+    pinMode(p, OUTPUT); digitalWrite(p, a == "high" ? HIGH : LOW);
+    pinMode_[k] = 'o';
+    out.print(F("  ")); out.print(w[1]); out.println(a == "high" ? F(" -> HIGH") : F(" -> LOW"));
+  } else if (a == "input" || a == "pullup") {
+    pinMode(p, a == "input" ? INPUT : INPUT_PULLUP);
+    pinMode_[k] = a == "input" ? 'i' : 'u';
+    out.println(F("  ok"));
+  } else if (a == "pwm" && n > 3) {
+    pinLevel[k] = constrain(w[3].toInt(), 0, 255);
+    pinMode(p, OUTPUT); analogWrite(p, pinLevel[k]);
+    pinMode_[k] = 'p';
+    out.println(F("  ok (PWM works on 3, 5, 6, 9, 10, 11)"));
+  } else out.println(F("  read | high | low | input | pullup | pwm <0-255>"));
+}
+
+void cmdAdc(String w[], int n) {
+  int p = n > 1 ? pinNumber(w[1]) : A0;
+  if (p < A0 || p > A5) { out.println(F("  adc <A0-A5> [samples]")); return; }
+  int samples = n > 2 ? constrain(w[2].toInt(), 1, 2000) : 60;
+  for (int i = 0; i < samples; i++) {
+    if (stopRequested()) break;
+    int v = analogRead(p);
+    out.print("  "); out.print(pad(String(v), 5));
+    for (int b = 0; b < v * 50 / 1023; b++) out.print('#');
+    out.println();
+    delay(80);
+  }
+}
+
+void cmdTone(String w[], int n) {
+  if (n < 2) { out.println(F("  tone <freq> [ms] [pin]")); return; }
+  int ms = n > 2 ? w[2].toInt() : 300, p = n > 3 ? pinNumber(w[3]) : 8;
+  if (p < 0) { out.println(F("  ! bad pin")); return; }
+  tone(p, w[1].toInt(), ms);
+  out.println(F("  beep"));
+}
+
+void cmdMatrix(String w[], int n, int starts[], const String &line) {
+  if (n < 2) { out.println(F("  matrix <text> | face | off")); return; }
+  if (w[1] == "off") { matrix.clear(); out.println(F("  matrix off")); }
+  else if (w[1] == "face") { show(FACE); holdMatrix(1500); }
+  else if (w[1] == "draw" && n > 2 && w[2].length() == 24) {
+    for (int i = 0; i < 24; i++) {
+      int v = strtol(w[2].substring(i, i + 1).c_str(), nullptr, 16);
+      for (int b = 0; b < 4; b++) scanFrame[i / 3][i % 3 * 4 + b] = v >> (3 - b) & 1;
+    }
+    matrix.renderBitmap(scanFrame, 8, 12);
+    holdMatrix(600000);                        // stays for 10 minutes, or until the next command
+    out.println(F("  drawn"));
+  }
+  else { out.println(F("  scrolling...")); scrollText(line.substring(starts[1])); }
+}
+
+void run(String line) {
+  line.trim();
+  if (!line.length()) return;
+  String w[12]; int starts[12];
+  int n = split(line, w, starts, 12);
+  w[0].toLowerCase();
+  if (n > 1 && w[0] != "matrix" && w[0] != "wifi") w[1].toLowerCase();
+  if (n > 1 && w[0] == "wifi") w[1].toLowerCase();
+  out.print(F("\n> ")); out.println(line.startsWith("wifi join") && n > 3 ? "wifi join \"" + w[2] + "\" ********" : line);
+  String c = w[0];
+  bool number = true;
+  for (unsigned int i = 0; i < c.length(); i++) if (!isDigit(c[i])) number = false;
+  if (number && n == 1) menu(c.toInt());
+  else if (c == "menu") showMenu();
+  else if (c == "sos") { if (n > 1 && w[1] == "setup") sosSetup(); else sos(); }
+  else if (c == "where") whereAmI();
+  else if (c == "weather") weather();
+  else if (c == "timer") { if (n > 1) presetAnswer = w[1]; timerRun(); }
+  else if (c == "ip") { if (n > 1 && w[1] == "auto") forgetAddress(); else netInfo(); }
+  else if (c == "morse") { if (n > 1) morseOut(line.substring(starts[1]), true); else menu(9); }
+  else if (c == "dice") dice();
+  else if (c == "help" || c == "?") cmdHelp();
+  else if (c == "info") cmdInfo();
+  else if (c == "wifi") cmdWifi(w, n, starts, line);
+  else if (c == "lan" && n > 1 && w[1] == "scan") cmdLanScan(w, n);
+  else if (c == "ping") cmdPing(w, n);
+  else if (c == "port") cmdPort(w, n);
+  else if (c == "get") cmdGet(w, n);
+  else if (c == "time") cmdTime(w, n);
+  else if (c == "ble" && (n < 2 || w[1] == "scan")) cmdBle(w, n);
+  else if (c == "i2c") cmdI2c();
+  else if (c == "pin") cmdPin(w, n);
+  else if (c == "adc") cmdAdc(w, n);
+  else if (c == "tone") cmdTone(w, n);
+  else if (c == "matrix") cmdMatrix(w, n, starts, line);
+  else if (c == "app") cmdApp(w, n);
+  else out.println(F("  unknown command: type menu"));
+}
+
+// ------------------------------------------------------------------ setup / loop
+String input;
+unsigned long lastByte = 0, lastBlink = 0;
+
+void setup() {
+  out.begin(115200);
+  matrix.begin();
+  show(FACE);
+  RTC.begin();
+  prefs.begin("r4pocket", false);
+  unsigned long t0 = millis();
+  while (!out && millis() - t0 < 3000) {}
+  appSetup();
+  showMenu();
+  netStart();                                   // Wi-Fi + the web page
+}
+
+void loop() {
+  while (out.available()) {
+    char ch = out.read();
+    lastByte = millis();
+    if (ch == '\n' || ch == '\r') { if (input.length()) { run(input); input = ""; } }
+    else if (input.length() < 200) input += ch;
+  }
+  // "No line ending" in the Serial Monitor: a short pause ends the command
+  if (input.length() && millis() - lastByte > 150) { run(input); input = ""; }
+  idleAnim();
+  pairLoop();
+  webLoop();
+  netWatch();
+}
+
+==============================================================================
+FILE: App.ino
+==============================================================================
+// The phone app's side of R4 Pocket: pairing, signed commands and firmware updates over Wi-Fi.
+//
+// Pairing, once per phone:
+//   1. the phone asks to pair; the LED matrix shows a two-digit code and the phone shows the same one
+//   2. you put a jumper wire between pins 5 and 8 on the board, which proves you're holding it
+//   3. phone and board now share a secret key. Take the wire out.
+// Every later request is signed with that key (HMAC-SHA256) and carries a counter, so other devices on
+// the Wi-Fi can't send commands or updates, and copying an old request doesn't work either.
+// The key itself crosses your Wi-Fi once, while pairing: pair on a network you trust.
+//
+// Updates: the phone offers a .ota file, the Wi-Fi chip downloads it from the phone, checks it, and
+// writes it to the main chip. Saved settings and paired phones survive. If the power goes during the
+// last step the board needs one normal upload over USB.
+
+#include <OTAUpdate.h>
+#include "sha256.h"
+#include "version.h"
+
+extern "C" {
+  fsp_err_t HW_SCE_McuSpecificInit(void);
+  fsp_err_t HW_SCE_RNG_Read(uint32_t *out);
+}
+
+const int WIRE_OUT = 8, WIRE_IN = 5;              // the pairing wire joins these two
+const int MAX_PHONES = 3;
+const unsigned long PAIR_MS = 120000;
+
+struct Phone { bool used; uint8_t key[32]; char name[24]; uint32_t lastCount; };
+Phone phones[MAX_PHONES];
+String bootId;                                    // new after every restart, part of every signature
+bool webPageOn = true;
+int otaError = 0;                                 // why the last update failed (0 = it didn't)
+
+struct Pairing {
+  bool on = false, wired = false;
+  String sid, name;
+  uint8_t phoneRandom[32], boardRandom[32];
+  int code = 0, slot = -1, good = 0;
+  unsigned long started = 0;
+} pairing;
+
+// ------------------------------------------------------------------ small helpers
+void randomBytes(uint8_t *b, int n) {             // the chip's true random generator
+  static bool ready = false;
+  if (!ready) { HW_SCE_McuSpecificInit(); ready = true; }
+  while (n > 0) {
+    uint32_t r[4];
+    HW_SCE_RNG_Read(r);
+    int k = min(n, 16);
+    memcpy(b, r, k);
+    b += k; n -= k;
+  }
+}
+
+String toHex(const uint8_t *b, int n) {
+  const char *d = "0123456789abcdef";
+  String s;
+  for (int i = 0; i < n; i++) { s += d[b[i] >> 4]; s += d[b[i] & 15]; }
+  return s;
+}
+
+bool fromHex(const String &s, uint8_t *b, int n) {
+  if ((int)s.length() != n * 2) return false;
+  for (int i = 0; i < n * 2; i++) {
+    char c = s[i];
+    int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+    if (v < 0) return false;
+    b[i / 2] = i % 2 ? b[i / 2] | v : v << 4;
+  }
+  return true;
+}
+
+String jsonText(const String &s) {                // "text" with quotes, safe inside JSON
+  String r = "\"";
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { r += '\\'; r += c; }
+    else if ((uint8_t)c >= 32) r += c;
+  }
+  return r + "\"";
+}
+
+String param(const String &path, const char *key) {   // one value out of /path?key=value&...
+  String k = String(key) + "=";
+  int i = path.indexOf('?');
+  while (i >= 0) {
+    if (path.startsWith(k, i + 1)) {
+      int a = i + 1 + k.length(), b = path.indexOf('&', a);
+      return urlDecode(b < 0 ? path.substring(a) : path.substring(a, b));
+    }
+    i = path.indexOf('&', i + 1);
+  }
+  return "";
+}
+
+String boardId() {                                // the last half of the MAC address
+  static String id;
+  if (!id.length()) {
+    byte mac[6];
+    WiFi.macAddress(mac);
+    id = toHex(mac + 3, 3);
+    id.toUpperCase();
+  }
+  return id;
+}
+
+// ------------------------------------------------------------------ paired phones
+int pairedPhones() {
+  int n = 0;
+  for (int i = 0; i < MAX_PHONES; i++) n += phones[i].used;
+  return n;
+}
+
+void appSetup() {
+  uint8_t r[8];
+  randomBytes(r, 8);
+  bootId = toHex(r, 8);
+  webPageOn = prefs.getBool("webpage", true);
+  for (int i = 0; i < MAX_PHONES; i++) {
+    uint8_t rec[56];
+    String key = "phone" + String(i);
+    phones[i].used = prefs.getBytesLength(key.c_str()) == sizeof(rec) &&
+                     prefs.getBytes(key.c_str(), rec, sizeof(rec)) == sizeof(rec);
+    if (!phones[i].used) continue;
+    memcpy(phones[i].key, rec, 32);
+    memcpy(phones[i].name, rec + 32, 24);
+    phones[i].name[23] = 0;
+    phones[i].lastCount = 0;
+  }
+}
+
+void forgetPhone(int i) {
+  phones[i].used = false;
+  prefs.remove(("phone" + String(i)).c_str());
+}
+
+int savePhone(const String &name, const uint8_t key[32]) {
+  int slot = -1;
+  for (int i = 0; i < MAX_PHONES && slot < 0; i++) if (phones[i].used && name == phones[i].name) slot = i;   // paired again
+  for (int i = 0; i < MAX_PHONES && slot < 0; i++) if (!phones[i].used) slot = i;
+  if (slot < 0) {                                 // full: replace them in turn
+    slot = prefs.getInt("nextphone", 0) % MAX_PHONES;
+    prefs.putInt("nextphone", slot + 1);
+  }
+  Phone &p = phones[slot];
+  p.used = true;
+  p.lastCount = 0;
+  memcpy(p.key, key, 32);
+  memset(p.name, 0, sizeof(p.name));
+  name.toCharArray(p.name, sizeof(p.name));
+  uint8_t rec[56];
+  memcpy(rec, p.key, 32);
+  memcpy(rec + 32, p.name, 24);
+  prefs.putBytes(("phone" + String(slot)).c_str(), rec, sizeof(rec));
+  return slot;
+}
+
+// app | app forget | app web on|off : only from the Serial Monitor
+void cmdApp(String w[], int n) {
+  if (out.capturing()) { out.println(F("  ! run this one from the Serial Monitor")); return; }
+  if (n > 1 && w[1] == "forget") {
+    for (int i = 0; i < MAX_PHONES; i++) forgetPhone(i);
+    out.println(F("  all phones forgotten: pair again from the app"));
+    return;
+  }
+  if (n > 2 && w[1] == "web") { setWebPage(w[2] != "off"); }
+  out.print(F("  R4 Pocket ")); out.print(FW_VERSION); out.print(F(", board ")); out.println(boardId());
+  for (int i = 0; i < MAX_PHONES; i++) if (phones[i].used) { out.print(F("  paired: ")); out.println(phones[i].name); }
+  if (!pairedPhones()) out.println(F("  no phone paired: open the R4 Pocket app on the same Wi-Fi"));
+  out.print(F("  web page for everyone on the Wi-Fi: ")); out.println(webPageOn ? F("on") : F("off"));
+  out.println(F("  app forget | app web on|off"));
+}
+
+void setWebPage(bool on) { webPageOn = on; prefs.putBool("webpage", on); }
+
+// Which paired phone signed this request? -1 = none. The signature ("&s=", always last) covers everything
+// before it plus this start's bootId, and the counter ("n") must go up every time.
+int signedBy(const String &path) {
+  int at = path.lastIndexOf("&s=");
+  if (at < 0) return -1;
+  uint8_t given[16], real[32];
+  if (!fromHex(path.substring(at + 3), given, 16)) return -1;
+  String body = path.substring(0, at), k = param(body, "k");
+  if (k.length() != 1 || k[0] < '0' || k[0] >= '0' + MAX_PHONES) return -1;
+  Phone &p = phones[k[0] - '0'];
+  if (!p.used) return -1;
+  hmacSha256(p.key, bootId + " " + body, real);
+  uint8_t diff = 0;
+  for (int i = 0; i < 16; i++) diff |= given[i] ^ real[i];
+  if (diff) return -1;
+  uint32_t count = strtoul(param(body, "n").c_str(), nullptr, 10);
+  if (count <= p.lastCount) return -1;            // an old request sent again
+  p.lastCount = count;
+  return k[0] - '0';
+}
+
+// ------------------------------------------------------------------ pairing
+void endPairing() {
+  pinMode(WIRE_OUT, INPUT);
+  pinMode(WIRE_IN, INPUT);
+  pinMode_[WIRE_OUT] = pinMode_[WIRE_IN] = 'i';
+}
+
+void startPairing(const String &name, const uint8_t phoneRandom[32]) {
+  uint8_t r[9];
+  randomBytes(r, 9);
+  pairing.on = true;
+  pairing.wired = false;
+  pairing.slot = -1;
+  pairing.good = 0;
+  pairing.sid = toHex(r, 8);
+  pairing.code = 10 + r[8] % 90;
+  pairing.name = name.length() ? name.substring(0, 23) : String("Phone");
+  pairing.started = millis();
+  memcpy(pairing.phoneRandom, phoneRandom, 32);
+  randomBytes(pairing.boardRandom, 32);
+  pinMode(WIRE_IN, INPUT_PULLUP);                 // the input first, so the two pins never fight
+  pinMode(WIRE_OUT, OUTPUT);
+  pinMode_[WIRE_IN] = 'u'; pinMode_[WIRE_OUT] = 'o';
+  out.print(F("\n  \"")); out.print(pairing.name); out.print(F("\" wants to pair. Code ")); out.println(pairing.code);
+  out.println(F("  same code on the phone? Then join pins 5 and 8 with a jumper wire."));
+}
+
+void pairLoop() {
+  if (!pairing.on) return;
+  unsigned long now = millis(), age = now - pairing.started;
+  if (pairing.wired) {                            // waiting for the phone to pick its key up
+    if (age > PAIR_MS + 20000) pairing.on = false;
+    return;
+  }
+  if (age > PAIR_MS) {
+    pairing.on = false;
+    endPairing();
+    out.println(F("  pairing timed out"));
+    done(false);
+    return;
+  }
+  static unsigned long lastStep = 0, lastDraw = 0;
+  if (now - lastDraw > 250) { lastDraw = now; holdMatrix(1000); drawTwoDigits(pairing.code, 1.0 - (float)age / PAIR_MS); }
+  if (now - lastStep < 30) return;
+  lastStep = now;
+  uint8_t bit;
+  randomBytes(&bit, 1);                           // random highs and lows: only a real wire copies them all
+  digitalWrite(WIRE_OUT, bit & 1);
+  delayMicroseconds(300);
+  pairing.good = digitalRead(WIRE_IN) == (bit & 1) ? pairing.good + 1 : 0;
+  if (pairing.good < 32) return;
+  endPairing();
+  uint8_t key[32];
+  Sha256 h;
+  h.add(pairing.phoneRandom, 32);
+  h.add(pairing.boardRandom, 32);
+  h.finish(key);
+  pairing.slot = savePhone(pairing.name, key);
+  pairing.wired = true;
+  pairing.started = now - PAIR_MS;                // 20 s for the phone to ask
+  out.print(F("  paired with \"")); out.print(pairing.name); out.println(F("\". Take the wire out."));
+  done(true);
+}
+
+// ------------------------------------------------------------------ firmware updates
+void otaFail(WiFiClient &c, const char *step, int code) {
+  otaError = code ? code : -1;
+  c.print("!" + String(step) + " " + String(code) + "\n");
+  out.print(F("  ! update failed at ")); out.print(step); out.print(' '); out.println(code);
+  done(false);
+}
+
+void runUpdate(WiFiClient &c, const String &path) {
+  String host = param(path, "h"), port = param(path, "p"), file = param(path, "f");
+  IPAddress ip;
+  if (!ip.fromString(host) || port.toInt() < 1 || !file.length()) { c.print(F("!request 0\n")); return; }
+  for (unsigned int i = 0; i < file.length(); i++) if (!isAlphaNumeric(file[i])) { c.print(F("!request 0\n")); return; }
+  String url = "http://" + ip.toString() + ":" + String(port.toInt()) + "/" + file;
+  out.print(F("\n  updating to ")); out.print(param(path, "v")); out.print(F(" from ")); out.println(url);
+  otaError = 0;
+  c.print(F("@begin\n"));
+  scanAnim();
+  OTAUpdate ota;
+  int r = ota.begin("/update.bin");
+  if (r != OTAUpdate::OTA_ERROR_NONE) return otaFail(c, "begin", r);
+  int size = ota.startDownload(url.c_str(), "/update.bin");
+  if (size <= 0) return otaFail(c, "download", size);
+  int got = 0, before = -1;
+  unsigned long moved = millis();
+  while ((got = ota.downloadProgress()) < size) {
+    if (got < 0) return otaFail(c, "download", got);
+    if (got != before) { before = got; moved = millis(); c.print("@download " + String(got) + " " + String(size) + "\n"); }
+    if (millis() - moved > 20000) return otaFail(c, "stalled", got);
+    scanAnim();
+    delay(150);
+  }
+  c.print(F("@verify\n"));
+  r = ota.verify();                               // the file's own checksum, checked by the Wi-Fi chip
+  if (r != OTAUpdate::OTA_ERROR_NONE) return otaFail(c, "verify", r);
+  c.print(F("@flash\n"));
+  show(OK);
+  delay(400);
+  c.stop();
+  delay(300);
+  r = ota.update("/update.bin");                  // the Wi-Fi chip rewrites this chip and restarts it
+  otaError = r ? r : -1;                          // only reached when that failed
+  out.print(F("  ! update failed: ")); out.println(r);
+  done(false);
+}
+
+// ------------------------------------------------------------------ the requests
+void sendJson(WiFiClient &c, const String &json) { sendHead(c, "application/json"); c.print(json); }
+
+String helloJson() {
+  return "{\"app\":\"r4pocket\",\"api\":1,\"id\":" + jsonText(boardId()) + ",\"fw\":\"" FW_VERSION "\",\"code\":" + String(FW_CODE) +
+         ",\"boot\":\"" + bootId + "\",\"phones\":" + String(pairedPhones()) + ",\"otaError\":" + String(otaError) + "}";
+}
+
+String statusJson() {
+  RTCTime t;
+  RTC.getTime(t);
+  return "{\"ssid\":" + jsonText(apMode ? String(apName()) : String(WiFi.SSID())) + ",\"ap\":" + (apMode ? "true" : "false") +
+         ",\"ip\":\"" + servedIP.toString() + "\",\"rssi\":" + String(apMode ? 0 : (int)WiFi.RSSI()) +
+         ",\"uptime\":" + String(millis() / 1000) + ",\"clock\":" + jsonText(t.getYear() < 2020 ? String("") : String(t)) +
+         ",\"chip\":" + jsonText(WiFi.firmwareVersion()) + ",\"web\":" + (webPageOn ? "true" : "false") +
+         ",\"fw\":\"" FW_VERSION "\",\"code\":" + String(FW_CODE) + "}";
+}
+
+// "v" = the 20 pins' values: 0/1 for D0-D13, 0-1023 for A0-A5. "m" = what each was last set to:
+// i input, u pull-up, o output, p PWM, ? not touched since the start. "w" = PWM levels.
+String pinsJson() {
+  const int an[] = {A0, A1, A2, A3, A4, A5};
+  String v, m, w;
+  for (int i = 0; i < 20; i++) {
+    char mode = pinMode_[i] ? pinMode_[i] : '?';
+    int value = i < 14 ? digitalRead(i) : mode == 'o' || mode == 'p' ? digitalRead(an[i - 14]) * 1023 : analogRead(an[i - 14]);
+    if (i) { v += ','; w += ','; }
+    v += value; w += pinLevel[i]; m += mode;
+  }
+  return "{\"v\":[" + v + "],\"m\":\"" + m + "\",\"w\":[" + w + "]}";
+}
+
+bool blockedForApp(String l) {
+  l.trim();
+  l.toLowerCase();
+  return l.startsWith("wifi join") || l.startsWith("wifi leave") || l == "7" || l == "app" || l.startsWith("app ");
+}
+
+void appHandle(WiFiClient &c, const String &path) {
+  if (path == "/api/hello") { sendJson(c, helloJson()); return; }
+
+  if (path.startsWith("/api/pair?")) {
+    uint8_t r[32];
+    if (pairing.on && !pairing.wired) { sendJson(c, F("{\"ok\":false,\"error\":\"busy\"}")); return; }
+    if (!fromHex(param(path, "r"), r, 32)) { sendJson(c, F("{\"ok\":false,\"error\":\"request\"}")); return; }
+    startPairing(param(path, "name"), r);
+    sendJson(c, "{\"ok\":true,\"sid\":\"" + pairing.sid + "\",\"code\":" + String(pairing.code) + ",\"secs\":" + String(PAIR_MS / 1000) + "}");
+    return;
+  }
+  if (path.startsWith("/api/pairing?")) {         // the phone asks every second how it's going
+    if (!pairing.on || param(path, "sid") != pairing.sid) { sendJson(c, F("{\"state\":\"over\"}")); return; }
+    if (param(path, "cancel") == "1") {
+      if (!pairing.wired) endPairing();
+      pairing.on = false;
+      holdMatrix(0);
+      sendJson(c, F("{\"state\":\"over\"}"));
+      return;
+    }
+    if (!pairing.wired) { sendJson(c, F("{\"state\":\"wait\"}")); return; }
+    sendJson(c, "{\"state\":\"paired\",\"slot\":" + String(pairing.slot) + ",\"r\":\"" + toHex(pairing.boardRandom, 32) + "\"}");
+    return;
+  }
+
+  int who = signedBy(path);
+  if (who < 0) {
+    c.print(F("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"unpaired\"}"));
+    return;
+  }
+  if (pairing.on && pairing.wired && who == pairing.slot) pairing.on = false;    // the new key works: done
+
+  if (path.startsWith("/api/status?")) sendJson(c, statusJson());
+  else if (path.startsWith("/api/pins?")) sendJson(c, pinsJson());
+  else if (path.startsWith("/api/run?")) {
+    String cmd = param(path, "c");
+    sendHead(c, "text/plain");
+    if (blockedForApp(cmd)) { c.print(F("  ! that would cut the app off: run it from the Serial Monitor\n")); return; }
+    out.live(&c);                                 // the answer goes out line by line while it runs
+    run(cmd);
+    out.live(nullptr);
+  }
+  else if (path.startsWith("/api/web?")) { setWebPage(param(path, "on") == "1"); sendJson(c, statusJson()); }
+  else if (path.startsWith("/api/unpair?")) { sendJson(c, F("{\"ok\":true}")); forgetPhone(who); }
+  else if (path.startsWith("/api/update?")) { sendHead(c, "text/plain"); runUpdate(c, path); }
+  else sendJson(c, F("{\"error\":\"unknown\"}"));
+}
+
+==============================================================================
+FILE: Everyday.ino
+==============================================================================
+// The numbered menu and the everyday features: where am I, SOS, weather, Wi-Fi, timer, Morse, dice.
+// (The Arduino IDE shows this as a second tab next to R4Pocket.)
+
+// ------------------------------------------------------------------ asking questions in the Serial Monitor
+String ask(const String &question) {
+  if (presetAnswer.length() || out.capturing()) {      // from the web page: nobody can type an answer
+    String a = presetAnswer; presetAnswer = "";
+    out.print("  "); out.print(question); out.print(' '); out.println(a);
+    return a;
+  }
+  delay(30);
+  while (out.available()) out.read();          // leftovers from the last line ending
+  out.print("  "); out.print(question); out.print(' ');
+  String s;
+  unsigned long last = millis();
+  while (true) {
+    if (out.available()) {
+      char c = out.read();
+      if (c == '\n' || c == '\r') break;
+      if (s.length() < 120) s += c;
+      last = millis();
+    } else if (s.length() && millis() - last > 600) break;   // "No line ending" in the Serial Monitor
+  }
+  s.trim();
+  out.println(question.indexOf("assword") >= 0 && s.length() ? String("********") : s);
+  return s;
+}
+
+void showMenu() {
+  out.println(F(
+    "\n  ===== R4 Pocket =====   type a number, then Enter\n"
+    "   1  Where am I?          your location on a map\n"
+    "   2  SOS                  send your location to your phone\n"
+    "   3  Weather here\n"
+    "   4  Wi-Fi around me\n"
+    "   5  Bluetooth around me\n"
+    "   6  Who's on my Wi-Fi\n"
+    "   7  Connect to Wi-Fi\n"
+    "   8  Timer\n"
+    "   9  Morse message        blink + beep any text\n"
+    "  10  Roll a dice\n"
+    "   0  Tools                pins, ping, ports, web pages, clock...\n"
+    "  (menu shows this again; any key stops a long job; ip = the web page's address)"));
+}
+
+// ------------------------------------------------------------------ talking to websites (HTTPS)
+// Returns the HTTP status (0 = couldn't connect) and puts the start of the answer in `body`.
+int webRequest(const char *method, const String &host, const String &path, const String &headers,
+               const String &payload, String &body, unsigned int maxBody) {
+  WiFiSSLClient c;
+  body = "";
+  if (!c.connect(host.c_str(), 443)) return 0;
+  String req = String(method) + " " + path + " HTTP/1.0\r\nHost: " + host +
+               "\r\nUser-Agent: R4Pocket/1.0\r\nConnection: close\r\n" + headers;
+  if (strcmp(method, "POST") == 0) req += "Content-Length: " + String(payload.length()) + "\r\n";
+  req += "\r\n";
+  c.print(req);
+  if (payload.length()) c.print(payload);
+  String head;
+  bool inBody = false;
+  unsigned long until = millis() + 15000;
+  while ((c.connected() || c.available()) && millis() < until) {
+    if (!c.available()) { scanAnim(); delay(5); continue; }
+    char ch = c.read();
+    if (!inBody) {
+      head += ch;
+      if (head.endsWith("\r\n\r\n")) inBody = true;
+      if (head.length() > 1500) head = head.substring(0, 40);   // the status line is all we need
+    } else if (body.length() < maxBody) body += ch;
+  }
+  c.stop();
+  int sp = head.indexOf(' ');
+  return sp > 0 ? head.substring(sp + 1, sp + 4).toInt() : 0;
+}
+
+// a number after "key": in a JSON answer, searching from `from`
+double jsonNum(const String &s, const char *key, int from) {
+  String k = String("\"") + key + "\":";
+  int i = s.indexOf(k, from);
+  if (i < 0) return NAN;
+  return strtod(s.c_str() + i + k.length(), nullptr);
+}
+
+// ------------------------------------------------------------------ 1  Where am I?
+Spot lastSpot;
+
+// A GPS module (NEO-6M and friends) on pins 0/1: its TX to pin 0. Works with no internet at all.
+bool gpsFix(Spot &s, unsigned long ms) {
+  Serial1.begin(9600);
+  String l;
+  unsigned long until = millis() + ms;
+  while (millis() < until) {
+    scanAnim();
+    if (!Serial1.available()) continue;
+    char c = Serial1.read();
+    if (c != '\n') { if (l.length() < 100) l += c; continue; }
+    // $GPRMC,hhmmss,A,ddmm.mmmm,N,dddmm.mmmm,E,...   (A = has a fix)
+    if (l.startsWith("$G") && l.substring(3, 6) == "RMC") {
+      String f[8]; int k = 0, p = 0;
+      for (int i = 0; i <= (int)l.length() && k < 8; i++)
+        if (i == (int)l.length() || l[i] == ',') { f[k++] = l.substring(p, i); p = i + 1; }
+      if (k >= 7 && f[2] == "A" && f[3].length() > 4 && f[5].length() > 5) {
+        double la = f[3].toDouble(), lo = f[5].toDouble();
+        s.lat = int(la / 100) + fmod(la, 100) / 60.0;
+        s.lng = int(lo / 100) + fmod(lo, 100) / 60.0;
+        if (f[4] == "S") s.lat = -s.lat;
+        if (f[6] == "W") s.lng = -s.lng;
+        s.acc = 10; s.how = "GPS";
+        return true;
+      }
+    }
+    l = "";
+  }
+  return false;
+}
+
+// The Wi-Fi networks around you, looked up in beaconDB (an open, free location database).
+bool wifiFix(Spot &s) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  int n = WiFi.scanNetworks();
+  String j = "{\"considerIp\":true,\"wifiAccessPoints\":[";
+  int used = 0;
+  for (int i = 0; i < n && used < 15; i++) {
+    String name = WiFi.SSID(i);
+    if (name.endsWith("_nomap")) continue;          // owners who asked not to be used for location
+    uint8_t b[6];
+    if (!WiFi.BSSID(i, b)) continue;
+    char mac[18];
+    snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4], b[5]);
+    j += String(used ? "," : "") + "{\"macAddress\":\"" + mac + "\",\"signalStrength\":" + WiFi.RSSI(i) + "}";
+    used++;
+  }
+  j += "]}";
+  String body;
+  int code = webRequest("POST", "api.beacondb.net", "/v1/geolocate", "Content-Type: application/json\r\n", j, body, 3000);
+  if (code != 200) {
+    out.print(F("  ! location service answered ")); out.println(code ? String(code) : String("nothing"));
+    return false;
+  }
+  s.lat = jsonNum(body, "lat", 0); s.lng = jsonNum(body, "lng", 0); s.acc = jsonNum(body, "accuracy", 0);
+  s.how = "Wi-Fi";
+  return !isnan(s.lat) && !isnan(s.lng);
+}
+
+String mapLink(const Spot &s) {
+  return "https://maps.google.com/?q=" + String(s.lat, 5) + "," + String(s.lng, 5);
+}
+
+bool locate(Spot &s, bool talk) {
+  if (talk) out.println(F("  looking for a GPS module on pins 0/1..."));
+  if (gpsFix(s, 2500)) return true;
+  if (WiFi.status() != WL_CONNECTED) {
+    bleOff();
+    if (prefs.getString("ssid", "").length()) joinWifi(prefs.getString("ssid", ""), prefs.getString("pass", ""));
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    if (talk) out.println(F("  ! no GPS and no internet. Connect to Wi-Fi (7) - a phone hotspot works too."));
+    return false;
+  }
+  if (talk) out.println(F("  no GPS: asking where the Wi-Fi networks around you are..."));
+  return wifiFix(s);
+}
+
+void whereAmI() {
+  Spot s;
+  if (!locate(s, true)) { done(false); return; }
+  lastSpot = s;
+  out.print(F("\n  You are about here (")); out.print(s.how); out.print(F(", within ~"));
+  out.print((int)s.acc); out.println(F(" m):"));
+  out.print(F("  ")); out.print(s.lat, 5); out.print(F(", ")); out.println(s.lng, 5);
+  out.print(F("  ")); out.println(mapLink(s));
+  if (s.acc > 2000) out.println(F("  (rough guess from your internet connection: no known Wi-Fi around)"));
+  done(true);
+}
+
+// ------------------------------------------------------------------ 2  SOS
+// Alerts go through ntfy.sh, a free push service: the phone app "ntfy" subscribes to your secret name.
+String sosTopic() {
+  String t = prefs.getString("sos", "");
+  if (t.length()) return t;
+  uint32_t seed = micros();
+  for (int i = 0; i < 64; i++) seed = seed * 31 + analogRead(A5) + analogRead(A4) * 7 + micros();
+  randomSeed(seed);
+  t = "r4sos-";
+  const char *abc = "abcdefghijkmnpqrstuvwxyz23456789";
+  for (int i = 0; i < 14; i++) t += abc[random(32)];
+  prefs.putString("sos", t);
+  return t;
+}
+
+void morseOut(const String &text, bool talk);
+
+bool sendAlert(const String &title, const String &msg, const String &click, const char *priority) {
+  String body;
+  String h = "Title: " + title + "\r\nPriority: " + priority + "\r\nTags: rotating_light\r\n";
+  if (click.length()) h += "Click: " + click + "\r\n";
+  int code = webRequest("POST", "ntfy.sh", "/" + sosTopic(), h, msg, body, 300);
+  return code == 200;
+}
+
+void sosSetup() {
+  out.println(F(
+    "\n  SOS sends your location to your phone as a loud alert. One-time setup:\n"
+    "   1. Install the free app \"ntfy\" (Play Store / App Store / F-Droid).\n"
+    "   2. Tap +  and subscribe to this name (keep it secret, anyone with it gets your alerts):"));
+  out.print(F("        ")); out.println(sosTopic());
+  out.println(F("   3. Make sure the board can reach the internet (7, Connect to Wi-Fi)."));
+  if (ask("Send a test alert now? (y/n)").startsWith("y")) {
+    bleOff();
+    if (WiFi.status() != WL_CONNECTED && prefs.getString("ssid", "").length())
+      joinWifi(prefs.getString("ssid", ""), prefs.getString("pass", ""));
+    bool ok = WiFi.status() == WL_CONNECTED && sendAlert("R4 Pocket test", "Test alert: SOS from your R4 Pocket will look like this.", "", "default");
+    out.println(ok ? F("  sent - check your phone") : F("  ! not sent: no internet"));
+    done(ok);
+  }
+  prefs.putBool("sosReady", true);
+}
+
+void sos() {
+  if (!prefs.getBool("sosReady", false)) { sosSetup(); return; }
+  out.println(F("  SOS! finding where you are..."));
+  Spot s;
+  bool where = locate(s, true);
+  if (where) lastSpot = s;
+  String msg = "I need help.";
+  if (where) msg += " I'm about here (" + s.how + ", within ~" + String((int)s.acc) + " m): " + mapLink(s);
+  else msg += " My location is unknown.";
+  bool sent = WiFi.status() == WL_CONNECTED && sendAlert("SOS from R4 Pocket", msg, where ? mapLink(s) : "", "urgent");
+  out.println(sent ? F("  SOS sent to your phone.") : F("  ! SOS NOT sent: no internet. Beeping SOS for people nearby."));
+  if (where) { out.print(F("  ")); out.println(mapLink(s)); }
+  done(sent);
+  // ... --- ... on the LED matrix and a buzzer (pin 8), so people nearby notice too
+  for (int i = 0; i < 3; i++) { if (stopRequested()) break; morseOut("SOS", false); delay(700); }
+  out.println(F("  (menu 2 > setup again: type  sos setup)"));
+}
+
+// ------------------------------------------------------------------ 3  Weather
+const char *weatherText(int c) {
+  if (c == 0) return "clear sky";
+  if (c <= 2) return "partly cloudy";
+  if (c == 3) return "cloudy";
+  if (c <= 48) return "fog";
+  if (c <= 57) return "drizzle";
+  if (c <= 67) return "rain";
+  if (c <= 77) return "snow";
+  if (c <= 82) return "rain showers";
+  if (c <= 86) return "snow showers";
+  return "thunderstorm";
+}
+
+void weather() {
+  Spot s = lastSpot;
+  if (isnan(s.lat) && !locate(s, true)) { done(false); return; }
+  lastSpot = s;
+  if (!needOnline()) return;
+  String body;
+  String path = "/v1/forecast?latitude=" + String(s.lat, 3) + "&longitude=" + String(s.lng, 3) +
+                "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
+                "&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto";
+  int code = webRequest("GET", "api.open-meteo.com", path, "", "", body, 3000);
+  int cur = body.indexOf("\"current\":{");
+  if (code != 200 || cur < 0) { out.println(F("  ! no weather right now")); done(false); return; }
+  int daily = body.indexOf("\"daily\":{");
+  double t = jsonNum(body, "temperature_2m", cur), feels = jsonNum(body, "apparent_temperature", cur);
+  double hum = jsonNum(body, "relative_humidity_2m", cur), wind = jsonNum(body, "wind_speed_10m", cur);
+  int wc = (int)jsonNum(body, "weather_code", cur);
+  out.print(F("\n  Now: ")); out.print(weatherText(wc)); out.print(F(", ")); out.print(t, 1);
+  out.print(F(" C (feels ")); out.print(feels, 0); out.println(F(" C)"));
+  out.print(F("  humidity ")); out.print(hum, 0); out.print(F("%, wind ")); out.print(wind, 0); out.println(F(" km/h"));
+  if (daily > 0) {
+    double hi = strtod(body.c_str() + body.indexOf("[", body.indexOf("temperature_2m_max", daily)) + 1, nullptr);
+    double lo = strtod(body.c_str() + body.indexOf("[", body.indexOf("temperature_2m_min", daily)) + 1, nullptr);
+    out.print(F("  today ")); out.print(lo, 0); out.print(F(" to ")); out.print(hi, 0); out.println(F(" C"));
+  }
+  scrollText(String(t, 0) + "C " + weatherText(wc));
+}
+
+// ------------------------------------------------------------------ 7  Connect to Wi-Fi (pick from a list)
+void connectWifi() {
+  if (!wifiReady()) return;
+  out.println(F("  looking for networks..."));
+  scanAnim();
+  int n = WiFi.scanNetworks();
+  if (n <= 0) { out.println(F("  no networks found")); done(false); return; }
+  n = min(n, 20);
+  for (int i = 0; i < n; i++) {
+    out.print(i + 1 < 10 ? "   " : "  "); out.print(i + 1); out.print("  "); out.print(bars(WiFi.RSSI(i)));
+    out.print("  "); out.print(WiFi.SSID(i));
+    if (WiFi.encryptionType(i) == ENC_TYPE_NONE) out.print(F("  (open)"));
+    out.println();
+  }
+  String names[20]; uint8_t enc[20];
+  for (int i = 0; i < n; i++) { names[i] = WiFi.SSID(i); enc[i] = WiFi.encryptionType(i); }
+  int k = ask("Which number? (Enter = cancel)").toInt();
+  if (k < 1 || k > n) { out.println(F("  cancelled")); return; }
+  String pass = enc[k - 1] == ENC_TYPE_NONE ? "" : ask("Password?");
+  if (joinWifi(names[k - 1], pass)) { prefs.putString("ssid", names[k - 1]); prefs.putString("pass", pass); }
+}
+
+// ------------------------------------------------------------------ 8  Timer (digits on the LED matrix)
+const uint16_t DIGITS[10] = {   // 3x5 digits, row by row, 3 bits each
+  0b111101101101111, 0b010110010010111, 0b111001111100111, 0b111001111001111, 0b101101111001001,
+  0b111100111001111, 0b111100111101111, 0b111001001010010, 0b111101111101111, 0b111101111001111};
+
+void drawTwoDigits(int v, float left) {
+  memset(scanFrame, 0, sizeof(scanFrame));
+  int d[2] = {v / 10 % 10, v % 10};
+  for (int k = 0; k < 2; k++)
+    for (int r = 0; r < 5; r++)
+      for (int c = 0; c < 3; c++)
+        if (DIGITS[d[k]] >> (14 - (r * 3 + c)) & 1) scanFrame[r + 1][2 + k * 5 + c] = 1;
+  for (int c = 0; c < 12; c++) scanFrame[7][c] = c < left * 12 ? 1 : 0;   // bar: time left
+  matrix.renderBitmap(scanFrame, 8, 12);
+}
+
+void timerRun() {
+  float mins = ask("How many minutes? (e.g. 5 or 0.5)").toFloat();
+  if (mins <= 0) { out.println(F("  cancelled")); return; }
+  unsigned long total = (unsigned long)(mins * 60000), start = millis();
+  out.println(F("  running - the matrix shows minutes left (seconds in the last minute). Any key stops."));
+  while (millis() - start < total) {
+    if (stopRequested()) { show(FACE); return; }
+    unsigned long left = total - (millis() - start);
+    unsigned long secs = (left + 999) / 1000;
+    drawTwoDigits(secs >= 60 ? (secs + 59) / 60 : secs, (float)left / total);
+    delay(100);
+  }
+  out.println(F("  TIME'S UP! (any key stops the beeping)"));
+  for (int i = 0; i < 40 && !stopRequested(); i++) {
+    show(i % 2 ? FACE : OK);
+    tone(8, 1800, 150);
+    delay(400);
+  }
+  show(FACE);
+}
+
+// ------------------------------------------------------------------ 9  Morse
+const char *MORSE[36] = {".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....", "..", ".---", "-.-", ".-..", "--",
+  "-.", "---", ".--.", "--.-", ".-.", "...", "-", "..-", "...-", ".--", "-..-", "-.--", "--..",
+  "-----", ".----", "..---", "...--", "....-", ".....", "-....", "--...", "---..", "----."};
+
+void flash(bool on, int ms) {
+  memset(scanFrame, on, sizeof(scanFrame));
+  matrix.renderBitmap(scanFrame, 8, 12);
+  digitalWrite(LED_BUILTIN, on);
+  if (on) tone(8, 750, ms);
+  delay(ms);
+}
+
+void morseOut(const String &text, bool talk) {
+  const int dot = 140;
+  pinMode(LED_BUILTIN, OUTPUT);
+  for (unsigned int i = 0; i < text.length(); i++) {
+    char ch = toupper(text[i]);
+    const char *code = isAlpha(ch) ? MORSE[ch - 'A'] : isDigit(ch) ? MORSE[26 + ch - '0'] : nullptr;
+    if (!code) { if (talk) out.print("/ "); flash(false, dot * 7); continue; }
+    if (talk) { out.print(code); out.print(' '); }
+    for (const char *p = code; *p; p++) { flash(true, *p == '.' ? dot : dot * 3); flash(false, dot); }
+    flash(false, dot * 2);
+    if (out.available()) break;
+  }
+  if (talk) out.println();
+  show(FACE);
+}
+
+// ------------------------------------------------------------------ 10  Dice
+void diceFace(int v) {
+  memset(scanFrame, 0, sizeof(scanFrame));
+  for (int i = 0; i < 12; i++) { scanFrame[0][i] = (i >= 2 && i <= 9); scanFrame[7][i] = (i >= 2 && i <= 9); }
+  for (int r = 0; r < 8; r++) { scanFrame[r][2] = 1; scanFrame[r][9] = 1; }
+  // pip spots inside the box: left/middle/right x = 4,5.5,7 ; top/middle/bottom y = 2,3.5,5
+  auto pip = [](int x, int y) { scanFrame[y][x] = 1; };
+  bool tl = v >= 4, tr = v >= 2, ml = v == 6, mr = v == 6, c = v % 2 == 1, bl = v >= 2, br = v >= 4;
+  if (tl) pip(4, 2);
+  if (tr) pip(7, 2);
+  if (ml) pip(4, 4);
+  if (mr) pip(7, 4);
+  if (c) { scanFrame[3][5] = scanFrame[3][6] = scanFrame[4][5] = scanFrame[4][6] = 1; }
+  if (bl) pip(4, 5);
+  if (br) pip(7, 5);
+  matrix.renderBitmap(scanFrame, 8, 12);
+}
+
+void dice() {
+  randomSeed(micros() ^ analogRead(A5));
+  int v = 1;
+  for (int i = 0; i < 12; i++) { v = random(1, 7); diceFace(v); tone(8, 300 + i * 60, 20); delay(40 + i * 15); }
+  out.print(F("  You rolled a ")); out.println(v);
+  holdMatrix(5000);                                 // the dice stays on the matrix for 5 seconds
+}
+
+// ------------------------------------------------------------------ the menu
+void menu(int choice) {
+  switch (choice) {
+    case 1: whereAmI(); break;
+    case 2: sos(); break;
+    case 3: weather(); break;
+    case 4: cmdWifiScan(); break;
+    case 5: { String w[1]; cmdBle(w, 0); break; }
+    case 6: { String w[2] = {"lan", "scan"}; cmdLanScan(w, 2); break; }
+    case 7: connectWifi(); break;
+    case 8: timerRun(); break;
+    case 9: { String t = ask("Message?"); if (t.length()) morseOut(t, true); break; }
+    case 10: dice(); break;
+    case 0: cmdHelp(); break;
+    default: out.println(F("  no such number")); showMenu();
+  }
+}
+
+==============================================================================
+FILE: Web.ino
+==============================================================================
+// R4 Pocket's own web page. Open the board's address in any browser on the same Wi-Fi (type "ip" in the
+// Serial Monitor to see it; it also scrolls on the LED matrix after joining). Tiles run commands; the box
+// runs anything you'd type in the Serial Monitor. The answer shows under it, with links you can tap.
+//
+// Anyone on the same Wi-Fi can open the page too. Away from home the board makes its own Wi-Fi
+// (POCKET_AP_NAME / POCKET_AP_PASS in arduino_secrets.h) and the page is at http://192.168.4.1
+
+WiFiServer web(80);
+
+#include "page.h"     // the page itself: kept in a .h file, the Arduino preprocessor mangles it in a .ino
+
+// ------------------------------------------------------------------ Wi-Fi: yours, or the board's own
+// Updates sent from the app are built without anybody's Wi-Fi password in them, so what
+// arduino_secrets.h says is copied into the board's own memory the first time.
+String apName() { return prefs.getString("apname", POCKET_AP_NAME); }
+String apPass() { return prefs.getString("appass", POCKET_AP_PASS); }
+
+void keepSecrets() {
+  if (!strlen(SECRET_WIFI_SSID)) return;
+  if (!prefs.getString("ssid", "").length()) { prefs.putString("ssid", SECRET_WIFI_SSID); prefs.putString("pass", SECRET_WIFI_PASS); }
+  if (apName() != POCKET_AP_NAME || !prefs.isKey("apname")) prefs.putString("apname", POCKET_AP_NAME);
+  if (apPass() != POCKET_AP_PASS || !prefs.isKey("appass")) prefs.putString("appass", POCKET_AP_PASS);
+}
+
+void startAP() {
+  bleOff();
+  out.print(F("  no known Wi-Fi: making my own, \"")); out.print(apName()); out.println(F("\""));
+  if (WiFi.beginAP(apName().c_str(), apPass().c_str()) != WL_AP_LISTENING) { out.println(F("  ! couldn't start my own Wi-Fi")); return; }
+  apMode = true;
+  delay(1500);
+}
+
+// The same address every time on the same Wi-Fi: routers often hand out a new one after each restart,
+// and then the page you had open stops answering. The first address this Wi-Fi gave is kept and asked
+// for again. "ip auto" forgets it.
+void useKeptAddress(const String &ssid) {
+  if (prefs.getString("ipnet", "") != ssid) return;
+  IPAddress ip, gw, sn, dns;
+  if (!ip.fromString(prefs.getString("ip", "")) || ip == IPAddress(0, 0, 0, 0) || !gw.fromString(prefs.getString("gw", "")) ||
+      !sn.fromString(prefs.getString("sn", ""))) return;
+  if (!dns.fromString(prefs.getString("dns", "")) || dns == IPAddress(0, 0, 0, 0)) dns = gw;
+  WiFi.config(ip, dns, gw, sn);
+}
+
+void keepAddress(const String &ssid) {
+  if (WiFi.localIP() == IPAddress(0, 0, 0, 0)) return;      // it comes a moment after joining
+  if (prefs.getString("ipnet", "") == ssid && prefs.getString("ip", "") != "0.0.0.0") return;
+  prefs.putString("ipnet", ssid);
+  prefs.putString("ip", WiFi.localIP().toString());
+  prefs.putString("gw", WiFi.gatewayIP().toString());
+  prefs.putString("sn", WiFi.subnetMask().toString());
+  prefs.putString("dns", WiFi.dnsIP(0).toString());
+  out.print(F("  this address is kept for next time: ")); out.println(WiFi.localIP());
+}
+
+void forgetAddress() {
+  prefs.remove("ipnet"); prefs.remove("ip"); prefs.remove("gw"); prefs.remove("sn"); prefs.remove("dns");
+  out.println(F("  kept address forgotten: the router picks one after the next restart"));
+}
+
+void netStart() {
+  apMode = false;
+  keepSecrets();
+  String s = prefs.getString("ssid", ""), p = prefs.getString("pass", "");
+  if (s.length()) useKeptAddress(s);
+  if (!s.length() || !joinWifi(s, p)) startAP();
+  webStart();
+}
+
+void webStart() {
+  IPAddress ip = WiFi.localIP();
+  if (ip == IPAddress(0, 0, 0, 0)) return;
+  if (!apMode) keepAddress(prefs.getString("ssid", ""));
+  web.begin();
+  servedIP = ip;
+  netInfo();
+  scrollText(ip.toString());                   // so you can read the address off the board too
+}
+
+void netInfo() {
+  if (servedIP == IPAddress(0, 0, 0, 0)) { out.println(F("  web page: not running (no Wi-Fi)")); return; }
+  out.print(F("  web page: http://")); out.println(servedIP);
+  if (apMode) { out.print(F("  (join the Wi-Fi \"")); out.print(apName()); out.print(F("\", password ")); out.print(apPass()); out.println(F(" first)")); }
+}
+
+// Wi-Fi dropped (a scan, the router restarting...): join again by itself
+void netWatch() {
+  static unsigned long last = 0;
+  if (millis() - last < 20000) return;
+  last = millis();
+  if (bleOn || apMode) return;
+  if (WiFi.status() != WL_CONNECTED) { out.println(F("\n  Wi-Fi dropped, joining again...")); netStart(); }
+  else if (WiFi.localIP() != servedIP) webStart();
+}
+
+// ------------------------------------------------------------------ answering the browser
+String urlDecode(const String &s) {
+  String r;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '+') r += ' ';
+    else if (c == '%' && i + 2 < s.length()) { r += (char)strtol(s.substring(i + 1, i + 3).c_str(), nullptr, 16); i += 2; }
+    else r += c;
+  }
+  return r;
+}
+
+void sendHead(WiFiClient &c, const char *type) {
+  c.print(F("HTTP/1.1 200 OK\r\nContent-Type: "));
+  c.print(type);
+  c.print(F("; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"));
+}
+
+void webLoop() {
+  if (servedIP == IPAddress(0, 0, 0, 0)) return;
+  WiFiClient c = web.available();
+  if (!c) return;
+  String first;
+  unsigned long until = millis() + 1500;
+  while (c.connected() && millis() < until) {          // the request line: GET /path HTTP/1.1
+    if (!c.available()) continue;
+    char ch = c.read();
+    if (ch == '\n') break;
+    if (first.length() < 900) first += ch;
+  }
+  String tail;
+  until = millis() + 300;
+  while (c.connected() && millis() < until) {          // the headers: not needed, just read them
+    if (c.available()) { tail += (char)c.read(); if (tail.endsWith("\r\n\r\n")) break; if (tail.length() > 8) tail.remove(0, 1); }
+  }
+  int a = first.indexOf(' '), b = first.indexOf(' ', a + 1);
+  String path = (a > 0 && b > a) ? first.substring(a + 1, b) : "/";
+  if (path.startsWith("/api/")) appHandle(c, path);          // the phone app (App tab)
+  else if (!webPageOn) {
+    c.print(F("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nThe web page is off. Use the R4 Pocket app, or type  app web on  in the Serial Monitor."));
+  }
+  else if (path.startsWith("/run?c=")) {
+    String cmd = urlDecode(path.substring(7));
+    cmd.trim();
+    String l = cmd; l.toLowerCase();
+    String answer;
+    if (l.startsWith("wifi join") || l.startsWith("wifi leave") || l == "7" || l.startsWith("app")) {
+      answer = "> " + cmd + "\n  ! that would cut the Wi-Fi this page uses: run it from the Serial Monitor";
+    } else {
+      out.capture(true);
+      run(cmd);
+      out.capture(false);
+      answer = out.captured();
+      answer.trim();
+      if (!answer.length()) answer = "(done)";
+    }
+    sendHead(c, "text/plain");
+    c.print(answer);
+  } else if (path == "/" || path.startsWith("/?")) {
+    sendHead(c, "text/html");
+    const char *p = PAGE;
+    size_t left = strlen(PAGE);
+    while (left) { size_t n = min(left, (size_t)1024); c.write((const uint8_t *)p, n); p += n; left -= n; }
+  } else {
+    c.print(F("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"));
+  }
+  delay(5);
+  c.stop();
+}
+
+==============================================================================
+FILE: arduino_secrets.h
+==============================================================================
+// Your Wi-Fi. Keep your own copy of this file private.
+#define SECRET_WIFI_SSID  ""
+#define SECRET_WIFI_PASS  ""
+#define POCKET_AP_NAME    "R4-Pocket"
+#define POCKET_AP_PASS    "r4pocket"
+
+==============================================================================
+FILE: page.h
+==============================================================================
+// R4 Pocket's web page (HTML, CSS and JavaScript in one string). Web.ino sends it to the browser.
+#pragma once
+const char PAGE[] = R"HTML(<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>R4 Pocket</title><style>
+*{box-sizing:border-box}
+body{margin:0;background:#000;color:#b6ffb0;font-family:ui-monospace,Consolas,"Courier New",monospace}
+#bg{position:fixed;inset:0;z-index:-1;opacity:.45}
+main{max-width:860px;margin:auto;padding:16px}
+h1{color:#39ff14;font-size:26px;margin:10px 0 2px;letter-spacing:3px;text-shadow:0 0 8px #39ff14}
+h1:after{content:"_";animation:k 1s steps(1) infinite}@keyframes k{50%{opacity:0}}
+.sub{color:#6fdc6f;margin-bottom:14px;font-size:13px}
+h2{color:#39ff14;font-size:13px;letter-spacing:2px;margin:18px 0 8px;border-bottom:1px solid #0f03;padding-bottom:4px}
+.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+button{background:rgba(0,18,0,.78);color:#b6ffb0;border:1px solid #1f5f1f;border-radius:10px;padding:11px 12px;text-align:left;cursor:pointer;font:inherit;font-size:14px;transition:all .15s}
+button small{display:block;color:#4fae4f;font-size:11px;margin-top:4px}
+button:hover{border-color:#39ff14;box-shadow:0 0 10px #39ff1466}
+button:active{transform:scale(.96);background:rgba(0,40,0,.9)}
+.sos{border-color:#ff3b3b;color:#ffb3b3}.sos small{color:#ff7a7a}
+.off{opacity:.45}
+form{display:flex;gap:8px;margin:18px 0 10px;background:rgba(0,18,0,.85);border:1px solid #1f5f1f;border-radius:10px;padding:6px 6px 6px 12px;align-items:center}
+form span{color:#39ff14;white-space:nowrap;font-size:13px}
+input{flex:1;min-width:0;background:transparent;color:#39ff14;border:0;font:inherit;font-size:15px;padding:8px 4px;outline:0}
+.go{background:#39ff14;color:#001a00;border:0;font-weight:700}
+pre{background:rgba(0,10,0,.88);border:1px solid #1f5f1f;border-radius:10px;padding:14px;white-space:pre-wrap;word-break:break-word;min-height:110px;font-size:13px;line-height:1.45;color:#9dff8f}
+a{color:#39ff14}.busy pre{opacity:.6}
+</style></head><body><canvas id=bg></canvas><main>
+<h1>R4 POCKET</h1><div class=sub>Sasos Mini flipper zero &middot; tap a command</div>
+<div id=t></div>
+<form onsubmit="r(c.value);c.value='';return false"><span>root@r4pocket:~$</span><input id=c placeholder="type any command" autocomplete=off autocapitalize=off><button class=go>RUN</button></form>
+<pre id=o>Ready.</pre></main>
+<script>
+// [group, name, command, question] - question "!" = ask yes/no first, "*" in front of the command = Serial Monitor only
+var C=[
+['EVERYDAY','Where am I?','where'],['EVERYDAY','SOS','sos','!Send SOS with your location to your phone?'],
+['EVERYDAY','SOS setup','sos setup'],['EVERYDAY','Weather','weather'],['EVERYDAY','Timer','timer','Minutes?'],
+['EVERYDAY','Roll a dice','dice'],['EVERYDAY','Morse','morse','Message to blink and beep?'],
+['NETWORK','Wi-Fi around','wifi scan'],['NETWORK','Wi-Fi status','wifi status'],['NETWORK',"Who's on my Wi-Fi",'lan scan'],
+['NETWORK','Ping','ping','Host? (e.g. google.com)'],['NETWORK','Port check','port','Host and port? (e.g. 192.168.100.1 80)'],
+['NETWORK','Get a web page','get','URL? (e.g. http://example.com)'],['NETWORK','Set the clock','time','UTC offset? (e.g. 2)'],
+['NETWORK','Web address','ip'],['NETWORK','Bluetooth scan','*ble scan'],['NETWORK','Join Wi-Fi','*wifi join'],
+['HARDWARE','Pin','pin','Pin and action? (13 high / 13 low / A0 read / 9 pwm 128)'],
+['HARDWARE','Analog graph','adc','Pin and samples? (e.g. A0 20)'],['HARDWARE','I2C scan','i2c scan'],
+['HARDWARE','Beep','tone','Frequency, ms, pin? (e.g. 1000 300 8)'],['HARDWARE','Board info','info'],
+['LED MATRIX','Scroll text','matrix','Text?'],['LED MATRIX','Face','matrix face'],['LED MATRIX','Off','matrix off'],
+['HELP','Menu','menu'],['HELP','All commands','help']];
+var t=document.getElementById('t'),g='',grid;
+C.forEach(function(d){
+ if(d[0]!=g){g=d[0];var h=document.createElement('h2');h.textContent='// '+g;t.appendChild(h);grid=document.createElement('div');grid.className='g';t.appendChild(grid)}
+ var b=document.createElement('button'),only=d[2][0]=='*',cmd=only?d[2].slice(1):d[2];
+ b.innerHTML=d[1]+'<small>$ '+cmd+(only?' &middot; serial only':'')+'</small>';
+ if(only)b.className='off';if(cmd=='sos')b.className='sos';
+ b.onclick=function(){
+  if(only){o.textContent='> '+cmd+'\n  run this one from the Serial Monitor: it uses the radio this page needs';return}
+  var q=d[3];if(!q)return r(cmd);
+  if(q[0]=='!'){if(confirm(q.slice(1)))r(cmd);return}
+  var v=prompt(q);if(v)r(cmd+' '+v)};
+ grid.appendChild(b)});
+var o=document.getElementById('o');
+function r(cmd){if(!cmd)return;o.textContent='> '+cmd+'\n  working...';document.body.className='busy';
+fetch('/run?c='+encodeURIComponent(cmd)).then(function(x){return x.text()}).then(function(s){
+o.innerHTML=s.replace(/[&<>]/g,function(m){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[m]}).replace(/(https?:\/\/[^\s]+)/g,'<a href="$1" target=_blank>$1</a>')})
+.catch(function(){o.textContent='! no answer from the board.\n  Is it powered and on this Wi-Fi? Its address scrolls on the LED matrix when it connects,\n  and the Serial Monitor shows it with: ip'}).finally(function(){document.body.className=''})}
+// falling code in the background
+var cv=document.getElementById('bg'),x=cv.getContext('2d'),F=16,cols,drops,ch='01アイウエオカキクケコサシスセソタチツテト<>/{}[]#$%&*+=;:';
+function size(){cv.width=innerWidth;cv.height=innerHeight;cols=Math.ceil(cv.width/F);drops=[];for(var i=0;i<cols;i++)drops[i]=Math.random()*-60}
+size();onresize=size;
+setInterval(function(){x.fillStyle='rgba(0,0,0,.09)';x.fillRect(0,0,cv.width,cv.height);x.font=F+'px monospace';
+for(var i=0;i<cols;i++){x.fillStyle=Math.random()<.04?'#d8ffd0':'#22c55e';x.fillText(ch[Math.random()*ch.length|0],i*F,drops[i]*F);
+if(drops[i]*F>cv.height&&Math.random()>.975)drops[i]=0;drops[i]++}},55);
+</script></body></html>)HTML";
+
+==============================================================================
+FILE: sha256.h
+==============================================================================
+// SHA-256 and HMAC-SHA256 (FIPS 180-4, RFC 2104), small and without any library.
+// The phone app signs every request with these, so only a paired phone can control the board.
+#pragma once
+#include <Arduino.h>
+
+class Sha256 {
+  uint32_t h[8];
+  uint8_t block[64];
+  uint32_t total = 0;
+  uint8_t fill = 0;
+
+  static uint32_t rot(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+  void compress() {
+    static const uint32_t K[64] = {
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+      w[i] = (uint32_t)block[i * 4] << 24 | (uint32_t)block[i * 4 + 1] << 16 | (uint32_t)block[i * 4 + 2] << 8 | block[i * 4 + 3];
+    for (int i = 16; i < 64; i++) {
+      uint32_t s0 = rot(w[i - 15], 7) ^ rot(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = rot(w[i - 2], 17) ^ rot(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t v[8];
+    memcpy(v, h, sizeof(v));
+    for (int i = 0; i < 64; i++) {
+      uint32_t t1 = v[7] + (rot(v[4], 6) ^ rot(v[4], 11) ^ rot(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + K[i] + w[i];
+      uint32_t t2 = (rot(v[0], 2) ^ rot(v[0], 13) ^ rot(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+      for (int k = 7; k > 0; k--) v[k] = v[k - 1];
+      v[4] += t1;
+      v[0] = t1 + t2;
+    }
+    for (int i = 0; i < 8; i++) h[i] += v[i];
+  }
+
+ public:
+  Sha256() {
+    static const uint32_t H[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    memcpy(h, H, sizeof(h));
+  }
+  void add(const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    total += n;
+    while (n--) { block[fill++] = *p++; if (fill == 64) { compress(); fill = 0; } }
+  }
+  void finish(uint8_t result[32]) {
+    uint32_t bits = total * 8;
+    uint8_t b = 0x80;
+    add(&b, 1);
+    b = 0;
+    while (fill != 56) add(&b, 1);
+    uint8_t len[8] = {0, 0, 0, 0,               // upper half stays 0: messages here are short
+                      (uint8_t)(bits >> 24), (uint8_t)(bits >> 16), (uint8_t)(bits >> 8), (uint8_t)bits};
+    add(len, 8);
+    for (int i = 0; i < 32; i++) result[i] = h[i / 4] >> (24 - 8 * (i % 4));
+  }
+};
+
+inline void hmacSha256(const uint8_t key[32], const String &message, uint8_t result[32]) {
+  uint8_t pad[64];
+  for (int i = 0; i < 64; i++) pad[i] = (i < 32 ? key[i] : 0) ^ 0x36;
+  uint8_t inner[32];
+  Sha256 a;
+  a.add(pad, 64); a.add(message.c_str(), message.length()); a.finish(inner);
+  for (int i = 0; i < 64; i++) pad[i] ^= 0x36 ^ 0x5c;
+  Sha256 b;
+  b.add(pad, 64); b.add(inner, 32); b.finish(result);
+}
+
+==============================================================================
+FILE: version.h
+==============================================================================
+// The firmware's version. Raise FW_CODE by one for every release: the phone app compares it to decide
+// whether an update is newer. tools/make_ota.py reads both lines, so keep them in this shape.
+#pragma once
+#define FW_VERSION "1.1.0"
+#define FW_CODE 2

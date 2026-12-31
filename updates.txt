@@ -1,0 +1,21 @@
+MEUCIQCfk4K7M1a96jpswOt8HRWgXKQ1yyk0tL/seBcQaKRmtQIgCitUZZLxDY7mZaR7B8yGCXAdHL3rQNB72E7ttA7J1Ho=
+{
+ "app": {
+  "version": "1.1.0",
+  "code": 2,
+  "file": "app/R4Pocket-app-1.1.0.apk",
+  "size": 2771484,
+  "sha256": "f37d46deecd99892cba1681a4dc857827505f0de5873c086fc21b1d46783d5e4",
+  "notes": "Finds board and app updates on GitHub."
+ },
+ "firmware": [
+  {
+   "version": "1.1.0",
+   "code": 2,
+   "file": "updates/R4Pocket-1.1.0.ota",
+   "size": 146239,
+   "sha256": "16a55a5bd9161c24f182a2169c9e65c1cb4cfd2b16dd87078698a7bb192497e0",
+   "notes": "Pairing with the phone app, and updates over Wi-Fi."
+  }
+ ]
+}
