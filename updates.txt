@@ -1,12 +1,12 @@
-MEYCIQDbCucSuO43+0SIUtPB7VuZASsNMvzN6BGawCJosugFwwIhAIVmjKYurBvg0JBTzG2jT9eZTQLJHTPMeoxyCkmAVmUT
+MEUCIEVIX2v3Z7xAIqLZq+1Rnx8ezMvYqXekh+TkOWhWYboaAiEAqNHu9lKBGRYKtmqBvP9TvmRJXsBiukqzrtNNd3pdqEs=
 {
  "app": {
-  "version": "1.1.0",
-  "code": 2,
-  "file": "app/R4Pocket-app-1.1.0.apk",
+  "version": "1.2.0",
+  "code": 3,
+  "file": "app/R4Pocket-app-1.2.0.apk",
   "size": 2771484,
-  "sha256": "f37d46deecd99892cba1681a4dc857827505f0de5873c086fc21b1d46783d5e4",
-  "notes": "Finds board and app updates on GitHub."
+  "sha256": "493c42f1cf052d6c583c12d3011bad5d91e2a4a3724aa315696f3e8a1d64206c",
+  "notes": "Tells you about new app versions as soon as you open it."
  },
  "firmware": [
   {
