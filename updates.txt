@@ -1,12 +1,12 @@
-MEUCIHpoUZlFLFMSwNplJS0ZW3LUNmOpUyRLPguwilcoFu+gAiEA/EgWzgsqdBzCQxD1/O73csPwXFufl5E54z9qHzSGUZ8=
+MEQCIGKZ28abEyfYV49L/HK4SDaFfgohW+ICv/7DUlEEhYWiAiAqEkmeGtgbNEmQZaDb0WOYX282Ns3SAnYYs4R6d/J9PA==
 {
  "app": {
-  "version": "1.3.0",
-  "code": 4,
-  "file": "app/R4Pocket-app-1.3.0.apk",
-  "size": 2771484,
-  "sha256": "51866fba93d6ec0eab6b915bdaee56b111aa256c147cf10a4ecf5e917b0d21fe",
-  "notes": "Finds updates sooner, offers app updates before pairing, and names app and board versions clearly."
+  "version": "1.4.0",
+  "code": 5,
+  "file": "app/R4Pocket-app-1.4.0.apk",
+  "size": 2820696,
+  "sha256": "3d8620d5254f7689a74038bf13ef4fc388239a735453df18feb19a7f604adcc5",
+  "notes": "New with a USB-C cable between the board and this phone:\n- Recover: puts R4 Pocket back on a board that stopped working. You'll pair again afterwards.\n- Wi-Fi setup: puts the board on another Wi-Fi, before or after pairing."
  },
  "firmware": [
   {

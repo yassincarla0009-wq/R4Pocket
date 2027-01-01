@@ -14,3 +14,7 @@ A pocket multitool for the Arduino UNO R4 WiFi, with an Android app to control a
 3. Install the app and tap **Find my board**. Join pins 5 and 8 with a jumper wire when it asks.
 
 After that, updates go over Wi-Fi from the app.
+
+## If the board stops working
+
+Plug it into the phone with a USB-C data cable and tap **Recover** in the app. It writes R4 Pocket again. Every phone has to pair again afterwards.
