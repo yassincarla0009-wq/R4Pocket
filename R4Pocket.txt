@@ -61,6 +61,9 @@ void forgetAddress();
 void appSetup();
 void pairLoop();
 void cmdApp(String w[], int n);
+void stopSnake();
+void snakeLoop();
+extern bool snakeOn;
 
 bool apMode = false;                 // on the board's own Wi-Fi, not yours
 IPAddress servedIP(0, 0, 0, 0);      // where the web page and the app find it
@@ -156,42 +159,48 @@ void scrollText(const String &text) {
 }
 
 // ------------------------------------------------------------------ standby animation
-// Four dots bouncing in a wave (like Google's), then the name scrolls by, then again.
-// It never blocks: loop() calls it often and it draws one small step at a time.
-const char IDLE_TEXT[] = "Sasos Mini flipper zero";
-unsigned long holdUntil = 0;      // something else is on the matrix until then
+// A little gorilla waves, then says HI, then waves again.
+// It never blocks: loop() calls it often and it only draws when the picture changes.
+const uint16_t GORILLA[3][8] = {         // 12 dots per row, the left one first
+  {0b000111100011,                       // the hand swings out
+   0b001111110011,
+   0b001011010110,
+   0b001111110110,
+   0b011111111100,
+   0b110111110000,
+   0b110111110000,
+   0b110011100000},
+  {0b000111101100,                       // and back in
+   0b001111110110,
+   0b001011010110,
+   0b001111110110,
+   0b011111111100,
+   0b110111110000,
+   0b110111110000,
+   0b110011100000},
+  {0b000000000000,                       // HI!
+   0b010010111010,
+   0b010010010010,
+   0b011110010010,
+   0b010010010000,
+   0b010010111010,
+   0b000000000000,
+   0b000000000000}};
+unsigned long holdUntil = 0;             // something else is on the matrix until then
 
 void holdMatrix(unsigned long ms) { holdUntil = millis() + ms; }
 
 void idleAnim() {
-  static uint8_t phase = 0;                  // 0 = dots, 1 = text
-  static unsigned long phaseStart = 0, lastStep = 0;
-  static int x = 12;
+  static uint8_t shown = 255;
+  static unsigned long since = 0;
   unsigned long now = millis();
-  if (now < holdUntil) { phase = 0; phaseStart = now; return; }
-  if (now - lastStep < 45) return;
-  lastStep = now;
-  if (phase == 0) {
-    float t = (now - phaseStart) / 1000.0;
-    memset(scanFrame, 0, sizeof(scanFrame));
-    for (int k = 0; k < 4; k++) {
-      float s = sin(t * 2 * PI * 1.1 - k * 0.7);          // each dot a little behind the one before
-      int y = 4 - (int)round(max(0.0f, s) * 3);            // only up, like a bounce
-      int x0 = 1 + k * 3;
-      scanFrame[y][x0] = scanFrame[y][x0 + 1] = scanFrame[y + 1][x0] = scanFrame[y + 1][x0 + 1] = 1;
-    }
-    matrix.renderBitmap(scanFrame, 8, 12);
-    if (t > 3.2) { phase = 1; x = 12; }
-  } else {
-    matrix.beginDraw();
-    matrix.background(0);
-    matrix.clear();
-    matrix.stroke(0xFFFFFFFF);
-    matrix.textFont(Font_5x7);
-    matrix.text(IDLE_TEXT, x, 1);
-    matrix.endDraw();
-    if (--x < -(int)(strlen(IDLE_TEXT) * 5)) { phase = 0; phaseStart = now; }
-  }
+  if (now < holdUntil) { shown = 255; since = now; return; }
+  unsigned long t = (now - since) % 5000;
+  uint8_t pic = t < 3500 ? t / 250 % 2 : 2;
+  if (pic == shown) return;
+  shown = pic;
+  for (int y = 0; y < 8; y++) for (int x = 0; x < 12; x++) scanFrame[y][x] = GORILLA[pic][y] >> (11 - x) & 1;
+  matrix.renderBitmap(scanFrame, 8, 12);
 }
 
 // ------------------------------------------------------------------ small helpers
@@ -679,6 +688,7 @@ void cmdMatrix(String w[], int n, int starts[], const String &line) {
 void run(String line) {
   line.trim();
   if (!line.length()) return;
+  stopSnake();                                   // one thing at a time on the matrix
   String w[12]; int starts[12];
   int n = split(line, w, starts, 12);
   w[0].toLowerCase();
@@ -742,6 +752,8 @@ void loop() {
   // "No line ending" in the Serial Monitor: a short pause ends the command
   if (input.length() && millis() - lastByte > 150) { run(input); input = ""; }
   idleAnim();
+  snakeLoop();
+  if (snakeOn) return;                          // every call to the Wi-Fi chip would slow the game down
   pairLoop();
   webLoop();
   netWatch();
@@ -956,6 +968,7 @@ void endPairing() {
 
 void startPairing(const String &name, const uint8_t phoneRandom[32]) {
   uint8_t r[9];
+  stopSnake();
   randomBytes(r, 9);
   pairing.on = true;
   pairing.wired = false;
@@ -1137,6 +1150,7 @@ void appHandle(WiFiClient &c, const String &path) {
     run(cmd);
     out.live(nullptr);
   }
+  else if (path.startsWith("/api/snake?")) openSnake(c);
   else if (path.startsWith("/api/web?")) { setWebPage(param(path, "on") == "1"); sendJson(c, statusJson()); }
   else if (path.startsWith("/api/unpair?")) { sendJson(c, F("{\"ok\":true}")); forgetPhone(who); }
   else if (path.startsWith("/api/update?")) { sendHead(c, "text/plain"); runUpdate(c, path); }
@@ -1556,6 +1570,89 @@ void menu(int choice) {
 }
 
 ==============================================================================
+FILE: Games.ino
+==============================================================================
+// Snake on the LED matrix. The phone is the controller, over one connection that stays open for the whole
+// game (route /api/snake). The phone sends single letters: u d l r = turn, s = new game, q = leave, and
+// a dot every 25 ms. The dots matter: without steady traffic the Wi-Fi chip naps between two messages and a turn
+// takes 250 ms to arrive instead of 20. The board answers with lines: "play 3 12" or "over 3 12" (score, best).
+
+#include "snake.h"
+
+Snake snake;
+WiFiClient snakeLink;
+bool snakeOn = false;
+unsigned long snakeStep = 0, snakeHeard = 0, snakeEnd = 0, snakeSaid = 0;
+
+void sayScore() {
+  snakeSaid = millis();
+  snakeLink.print(String(snake.over ? "over " : "play ") + String(snake.score()) + " " + String(prefs.getInt("snakebest", 0)) + "\n");
+}
+
+void startSnake() {
+  uint32_t seed;
+  randomBytes((uint8_t *)&seed, 4);
+  snake.start(seed);
+  snakeStep = millis();
+  sayScore();
+}
+
+// The request stays open: webLoop() must not close it while snakeOn is true.
+void openSnake(WiFiClient &c) {
+  sendHead(c, "text/plain");
+  snakeLink = c;
+  snakeOn = true;
+  snakeHeard = millis();
+  startSnake();
+}
+
+void stopSnake() {
+  if (!snakeOn) return;
+  snakeOn = false;
+  snakeLink.stop();
+  holdMatrix(0);
+}
+
+void snakeLoop() {
+  if (!snakeOn) return;
+  holdMatrix(1000);
+  for (int n = snakeLink.available(); n > 0; n--) {
+    int ch = snakeLink.read();
+    if (ch < 0) break;
+    snakeHeard = millis();
+    if (ch == 'q') { stopSnake(); return; }
+    if (ch == 's' && snake.over) startSnake();
+    else snake.turn(ch);
+  }
+  unsigned long now = millis();
+  if (now - snakeHeard > 3000) { stopSnake(); return; }        // the phone is gone
+  unsigned long wait = snake.waiting ? snake.pace() / 2 : snake.pace();    // a turn doesn't wait for the whole step
+  bool draw = false;
+  if (!snake.over && now - snakeStep >= wait) {
+    snakeStep = now;
+    int before = snake.score();
+    snake.step();
+    draw = true;
+    if (snake.over) {
+      snakeEnd = now;
+      if (snake.score() > prefs.getInt("snakebest", 0)) prefs.putInt("snakebest", snake.score());
+    }
+    if (snake.over || snake.score() != before) sayScore();
+  }
+  if (now - snakeSaid > 1000) sayScore();                      // the app knows by this that the board is there
+  static unsigned long lastDraw = 0;
+  if (!draw && now - lastDraw < 40) return;
+  lastDraw = now;
+  if (!snake.over) snake.draw(scanFrame, now / 160 % 2);       // the food blinks
+  else {
+    unsigned long since = now - snakeEnd;
+    if (since > 1500) { drawTwoDigits(snake.score(), 0); return; }
+    if (since / 250 % 2) memset(scanFrame, 0, sizeof(scanFrame)); else snake.draw(scanFrame, false);
+  }
+  matrix.renderBitmap(scanFrame, 8, 12);
+}
+
+==============================================================================
 FILE: Web.ino
 ==============================================================================
 // R4 Pocket's own web page. Open the board's address in any browser on the same Wi-Fi (type "ip" in the
@@ -1719,6 +1816,7 @@ void webLoop() {
   } else {
     c.print(F("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"));
   }
+  if (snakeOn) return;                                       // this connection is the game now
   delay(5);
   c.stop();
 }
@@ -1887,10 +1985,85 @@ inline void hmacSha256(const uint8_t key[32], const String &message, uint8_t res
 }
 
 ==============================================================================
+FILE: snake.h
+==============================================================================
+// Snake for the 12 x 8 matrix. Nothing in here needs the board, so tools/test_snake.cpp can play it on a computer.
+#pragma once
+#include <stdint.h>
+#include <string.h>
+
+struct Snake {
+  static const int W = 12, H = 8, CELLS = W * H, START = 3;
+  uint8_t body[CELLS];                            // the head first; a cell is y * 12 + x
+  int length = 0, food = -1;                      // food -1: no room left
+  char dir = 'r', turns[3];                       // u d l r, and the turns still to make
+  int waiting = 0;
+  bool over = false;
+  uint32_t dice = 1;
+
+  void start(uint32_t seed) {
+    dice = seed ? seed : 1;
+    length = START;
+    for (int i = 0; i < START; i++) body[i] = 3 * W + 4 - i;
+    dir = 'r';
+    waiting = 0;
+    over = false;
+    placeFood();
+  }
+
+  int score() const { return length - START; }
+  int pace() const { int ms = 240 - 5 * score(); return ms < 100 ? 100 : ms; }   // ms per step, faster with every bite
+
+  bool on(int cell, int count) const {
+    for (int i = 0; i < count; i++) if (body[i] == cell) return true;
+    return false;
+  }
+
+  // Quick taps wait in line, so "up, left" within one step makes both turns. Turning back on itself is ignored.
+  void turn(char d) {
+    if (d != 'u' && d != 'd' && d != 'l' && d != 'r') return;
+    char last = waiting ? turns[waiting - 1] : dir;
+    bool upright = last == 'u' || last == 'd';
+    if (waiting < 3 && (d == 'u' || d == 'd') != upright) turns[waiting++] = d;
+  }
+
+  void step() {
+    if (over) return;
+    if (waiting) { dir = turns[0]; waiting--; memmove(turns, turns + 1, waiting); }
+    int x = body[0] % W, y = body[0] / W;
+    if (dir == 'l') x = (x + W - 1) % W;          // through one edge, in at the other
+    if (dir == 'r') x = (x + 1) % W;
+    if (dir == 'u') y = (y + H - 1) % H;
+    if (dir == 'd') y = (y + 1) % H;
+    int next = y * W + x;
+    bool eats = next == food;
+    if (on(next, eats ? length : length - 1)) { over = true; return; }     // the tail's last cell is free by then
+    if (eats) length++;
+    memmove(body + 1, body, length - 1);
+    body[0] = next;
+    if (eats) placeFood();
+  }
+
+  void placeFood() {
+    int room = CELLS - length;
+    if (room <= 0) { food = -1; over = true; return; }                     // the whole matrix: you won
+    dice ^= dice << 13; dice ^= dice >> 17; dice ^= dice << 5;
+    int skip = dice % room;
+    for (int c = 0; c < CELLS; c++) if (!on(c, length) && skip-- == 0) { food = c; return; }
+  }
+
+  void draw(uint8_t f[H][W], bool foodLit) const {
+    memset(f, 0, CELLS);
+    for (int i = 0; i < length; i++) f[body[i] / W][body[i] % W] = 1;
+    if (food >= 0 && foodLit) f[food / W][food % W] = 1;
+  }
+};
+
+==============================================================================
 FILE: version.h
 ==============================================================================
 // The firmware's version. Raise FW_CODE by one for every release: the phone app compares it to decide
 // whether an update is newer. tools/make_ota.py reads both lines, so keep them in this shape.
 #pragma once
-#define FW_VERSION "1.2.0"
-#define FW_CODE 3
+#define FW_VERSION "1.3.0"
+#define FW_CODE 4
